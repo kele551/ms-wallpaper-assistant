@@ -8018,7 +8018,9 @@ function Get-BwCandidates($meta, $mode) {
   } else { $suf = @('_UHD') }
   $suf += '_1920x1080'
   $urls = @($suf | Select-Object -Unique | ForEach-Object { "$ub$_.jpg" })
-  $urls += "$ub.jpg"
+  # 2026-11-29 删掉原来追加的无后缀地址($ub.jpg)：必应只提供带尺寸后缀的文件，
+  # 无后缀实测 404。它排在候选最后，会把"前两张被闸门筛掉"的结论覆盖成
+  # "下载失败(fail)"，看上去像网络问题，排查方向全被带偏。
   # 不要写 `return ,$urls` —— 那会把整个数组当成一个元素, 调用方一旦写成
   # @(Get-BwCandidates ...) 就只看到 1 个。(文件里另一处注释专门讲过这个坑。)
   return $urls
@@ -8609,8 +8611,13 @@ public static class BwQuality {
 }
 '@ -ReferencedAssemblies @('System.Drawing')
 }
-function Test-BwQualityGate([string]$path) {
+function Test-BwQualityGate([string]$path, [switch]$OfficialDaily) {
   # 返回 $false = 太糊, 不入库; $true = 通过(或无法判定时放行, 避免误杀)。
+  # 2026-11-29 用户「必应模式还是坚持每日一换」：官方每日图（必应当日图）免检。
+  # 实测当天图 luma 44.5（低于极暗闸 50）但拉普拉斯方差 941（很清晰）——
+  # 它是编辑精选、一天只有这一张，被闸门拦掉就等于当天彻底没图换，
+  # 日志还会每 15 分钟刷一遍"下载失败"，看着像网络坏了。
+  if ($OfficialDaily) { return $true }
   if (-not (Test-Path -LiteralPath $path)) { return $true }
   try {
     $score = [BwQuality]::GetLaplacianVariance($path)
@@ -8633,7 +8640,7 @@ function Test-BwQualityGate([string]$path) {
     return $true
   } catch { return $true }
 }
-function Save-BwFile([string[]]$urls, [string]$path, [hashtable]$meta = $null, [int64]$MaxBytes = 0, [int]$TimeoutSec = 300, [int]$MinWidth = 0, [double]$MinAspect = 0, [double]$MaxAspect = 0, [int]$Crop169MinWidth = 0, [switch]$TotalDeadline) {
+function Save-BwFile([string[]]$urls, [string]$path, [hashtable]$meta = $null, [int64]$MaxBytes = 0, [int]$TimeoutSec = 300, [int]$MinWidth = 0, [double]$MinAspect = 0, [double]$MaxAspect = 0, [int]$Crop169MinWidth = 0, [switch]$TotalDeadline, [switch]$OfficialDaily) {
   # 试运行: 只说一声, 一张都不下。-DryRun 的意思就是"什么都不改",
   # 少了这道闸, 后台补漏 (Invoke-BwBackfill) 在试运行时照样会真去下载。
   if ($global:BWDry) { Log ('试运行: 本应下载 -> ' + (Split-Path $path -Leaf)); return $false }
@@ -8748,7 +8755,7 @@ function Save-BwFile([string[]]$urls, [string]$path, [hashtable]$meta = $null, [
           }
         }
         # 2026-11-08: 清晰度(模糊)闸门 —— 分辨率达标还不够, 糊/抖动/失焦的图照样挡在入库前。
-        if ((Test-BwQualityGate $tmp) -eq $false) {
+        if ((Test-BwQualityGate $tmp -OfficialDaily:$OfficialDaily) -eq $false) {
           Log ('清晰度不足(模糊/失焦), 跳过不落盘: ' + (Split-Path $path -Leaf))
           Remove-BwFile $tmp
           $global:BWLastDlStatus = 'blur'
@@ -8983,7 +8990,7 @@ function Invoke-BwBackfill($s) {
     $m = $null
     if ($meta) { $m = @{ date=$bday; title=$meta.title; copyright=($meta.copyright -replace '\s*[(（]©.*$',''); source_type='必应'; source_url=('https://cn.bing.com' + $meta.urlbase); source_link='https://www.bing.com' } }
     elseif ($it) { $m = @{ date=$it.date; title=''; copyright=''; source_type='必应归档'; source_url=$it.url; source_link='' } }
-    if (Save-BwFile $urls $path $m) { $ok++; $gotThrough = $day } else { $fail++ }
+    if (Save-BwFile $urls $path $m -OfficialDaily) { $ok++; $gotThrough = $day } else { $fail++ }
     Start-Sleep -Milliseconds 400
   }
   if (($ok + $skip + $fail) -gt 0) {
@@ -9075,7 +9082,7 @@ function Wait-BwFlow([int]$ms, [int]$ok, [ref]$frame) {
   }
 }
 
-function Invoke-SpotlightFetch([int]$count, [switch]$SetWall, [switch]$Quiet, [switch]$Counter, [switch]$IgnoreDailyCap, [switch]$ForceDue) {
+function Invoke-SpotlightFetch([int]$count, [switch]$SetWall, [switch]$Quiet, [switch]$Counter, [switch]$IgnoreDailyCap, [switch]$ForceDue, [int]$MaxTries = 0) {
   # -ForceDue: 「库全用过、队列洗不出来」的救急专用 —— 允许穿透低频模式(pool_end)闸门。
   # 2026-11-16 事故: 本地库 29 张全看过, 低频闸门把 next_try 锁到次日 08:00,
   # 期间一次请求都不发, 日志却写"先下的 1 张没下到" -> 桌面一整天换不了图,
@@ -9144,6 +9151,8 @@ function Invoke-SpotlightFetch([int]$count, [switch]$SetWall, [switch]$Quiet, [s
   # 抽 20 次只成 1 张，队列永远补不满、每轮都得走救急。多区域打开后单张成本约 0.6s，
   # 给到 count*8 / 下限 24，一轮就能把队列补够（后台跑，不挡换图）。
   $maxTries = [Math]::Max($count * 8, 24)
+  # 2026-11-29: 到点换图前的"先抓本源"要限时, 不能因为源慢/没货把整次换图拖上几分钟。
+  if ($MaxTries -gt 0) { $maxTries = [Math]::Min($maxTries, $MaxTries) }
   # 循环只看**真的新增了几张**。以前把"已存在"也算进配额, 于是库一大(几十张),
   # 连着抽到的全是库里已有的图, 配额被"已存在"耗尽 -> 一张新图都不下,
   # 客户就一直轮换那批老图, 越用越觉得"怎么老是这几张"。
@@ -9247,7 +9256,7 @@ function Invoke-BwUpdate {
     [void](New-BwDir $dir)
     if (-not (Test-Path $path)) {
       $m = @{ date=(Get-BwDisplayDate $meta); title=$meta.title; copyright=($meta.copyright -replace '\s*[(（]©.*$',''); source_type='必应'; source_url=('https://cn.bing.com' + $meta.urlbase); source_link='https://www.bing.com' }
-      if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m)) { Log '巡检: 下载失败, 下次再试'; return }
+      if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m -OfficialDaily)) { Log '巡检: 下载失败, 下次再试'; return }
       Log ('巡检: 官方已更新 -> ' + $name)
     }
     $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper
@@ -9341,10 +9350,10 @@ function Invoke-BwOnTimeSwap {
   # 2026-11-09 用户「倒计时一定要准确，到时间必须切换壁纸，不能有等待时间」。
   # 旧的 -Cycle 会先升级检查 / 补漏 / 联网抓图，网络卡住时十几分钟换不了图，
   # 倒计时却早已归零（实测 14:44 到点，15:00 壁纸仍是 14:34 那张）。
-  # 这条通道只做一件事：从**本地已有的图**里挑一张立刻设上桌面。
-  # 绝不联网、绝不下载、绝不删图、绝不补货 —— 所以只要本地还有一张能用的图，
-  # 到点就一定换得掉，耗时是「读文件头 + 一次系统 API」，秒级以内。
-  # 本模式库没图时才退到其它本地库（会在日志里写明），仍然零网络。
+  # 这条通道的主体仍是从**本地已有的图**里挑一张立刻设上桌面（不删图、不补货）。
+  # 2026-11-29 用户补了一条顺序：「切到独立模式后先执行本模式的操作，实在没有图片
+  # 可抓才切换图源，而不是立马换源」—— 所以本模式库没有未看过的图时，先按本模式
+  # 抓一次（限 8 次请求、10 分钟内不重复抓），仍抓不到才退到其它本地库。
   try {
     $null = Ensure-BwDirs
     $c = Get-BwConfig
@@ -9434,9 +9443,68 @@ function Invoke-BwOnTimeSwap {
         return $true
       }
     }
+    # 2026-11-29 用户要求「四个模式虽然互通，但切到独立模式后先执行本模式的操作，
+    # 实在没有图片可抓才切换图源，而不是立马执行切换」。
+    # 原来到点换图时本地没有未看过的图就直接借别的库，桌面冒出万象/随拍的图，
+    # 用户体感就是"被自动换源"。现在先按本模式抓一次（限 8 次请求、10 分钟内不重复抓），
+    # 抓到新图就用；确实抓不到才走下面的借图兜底。必应模式仍按每日一换，不参与。
+    $ownTag = ''
+    $ownGot = 0
+    try {
+      $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+      if ($ownTag) {
+        $lt0 = $null
+        try {
+          if ($mode -eq 'focus') { $lt0 = Get-BwTime ([string](Get-BwFetchStats).last_try) }
+          else {
+            $rec0 = Get-BwSrcRec (Get-BwSrcRecs) $mode
+            if ($rec0) { $lt0 = Get-BwTime ([string]$rec0.last_try) }
+          }
+        } catch {}
+        if ($lt0 -and (((Get-Date) - $lt0).TotalMinutes -lt 10)) {
+          Log ('准时换图: 本模式(' + $ownTag + ') 10 分钟内刚抓过, 这次不重复请求')
+        } else {
+          $got = @()
+          if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count 1 -Quiet -ForceDue -MaxTries 8) }
+          else { $got = @(Invoke-BwSrcFetch -key $mode -count 1 -Quiet -Force) }
+          $ownGot = @($got).Count
+          Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
+        }
+      }
+    } catch { Log ('准时换图: 本模式抓取异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+    if ($ownTag) {
+      $ownFiles = @(Get-BwRotPool)
+      $usedNow = Get-BwUsedKeys $s
+      $ownFresh = @($ownFiles | Where-Object { -not $usedNow.ContainsKey((Get-BwNameKey $_.Name)) } | Sort-Object { Get-Random })
+      foreach ($f in @($ownFresh)) {
+        try {
+          $p = [string]$f.FullName
+          if ((-not $p) -or ($p -ieq $cur) -or (-not (Test-Path -LiteralPath $p))) { continue }
+          if (-not (Test-BwImageOk $p)) { continue }
+          $gd = $null
+          try { $gd = Get-BwImageSize $p } catch {}
+          if ($gd -and ([int]$gd.H -gt 0)) {
+            $iar = [double]$gd.W / [double]$gd.H
+            if (-not (Test-BwAspectFit $iar $sar)) { continue }
+          }
+          if (Set-BwWall $p) {
+            $s.last_wall = $p
+            $s.shown = [int]$s.shown + 1
+            $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            Add-BwHist $s $f.Name
+            Add-BwSrcRot $p
+            if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
+            Save-BwStateKeepFav $s
+            Log ('准时换图(先抓本模式(' + $ownTag + ') -> 用上本源新图) -> ' + $f.Name)
+            return $true
+          }
+        } catch {}
+      }
+    }
     # 2026-11-18 口径保留：绝不切 wallpaper_mode、不写 auto_switch —— 面板显示与第二天都按你选的模式走。
     # 2026-11-22 用户选「借图但不切模式」：本模式库看完时，从别的本地库借一张没看过的图先换上，
     # 只借"图"用，模式不动。必应模式维持原样（用户 11-18 明确它保持不动），不参与借图。
+    # 2026-11-29 起这一条只在本模式**确实抓不到**新图之后才执行（见上面的先抓本源）。
     if ([bool]$c.bing_only) {
       $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
       Save-BwStateKeepFav $s
@@ -9619,7 +9687,7 @@ function Invoke-BwCycle {
         } else {
           if (-not (Test-Path -LiteralPath $path)) {
             $m = @{ date=$bday; title=$meta.title; copyright=($meta.copyright -replace '\s*[(（]©.*$',''); source_type='必应'; source_url=('https://cn.bing.com' + $meta.urlbase); source_link='https://www.bing.com' }
-            if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m)) { $path = $null }
+            if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m -OfficialDaily)) { $path = $null }
           }
           if (-not $path) {
             # 这里必须直接 return 且不记账。以前下载失败也照样把 last_bing_date 写成今天,
@@ -15158,7 +15226,7 @@ function Invoke-BwPanelBingNow {
             copyright = ($meta.copyright -replace '\s*[(（]©.*$', '')
             source_type = '必应'; source_url = ('https://cn.bing.com' + $meta.urlbase)
             source_link = 'https://www.bing.com' }
-    if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m)) { $path = $null }
+    if (-not (Save-BwFile (Get-BwCandidates $meta ($c.resolution_mode)) $path $m -OfficialDaily)) { $path = $null }
   }
   if (-not $path) {
     Log '面板: 必应当日图下载失败, 后台下一轮会再试'
