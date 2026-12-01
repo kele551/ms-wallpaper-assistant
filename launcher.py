@@ -47,6 +47,35 @@ import datetime
 import panel_gui
 import ctypes
 
+# ── 错误上报（2026-12-01）：脱敏后 POST 共享错误库，默认开启、用户可一键关闭 ──
+try:
+    import 错误上报 as _report
+except Exception:                               # noqa: BLE001
+    class _ReportStub(object):
+        @staticmethod
+        def report(*a, **k):
+            return False
+        @staticmethod
+        def enabled(*a, **k):
+            return False
+        @staticmethod
+        def status():
+            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0}
+    _report = _ReportStub()
+
+
+def _maybe_report(event, exc=None, d=None):
+    """真实错误点统一入口：异步上报，永不阻塞、永不抛异常。"""
+    try:
+        import threading as _th
+        base = str(d) if d else ''
+        _th.Thread(target=_report.report, args=(event, exc),
+                   kwargs={'base': base, 'cache_dir': base,
+                           'version': VERSION, 'build_id': VERSION},
+                   daemon=True).start()
+    except Exception:
+        pass
+
 VERSION = '2.5.3'
 # 【2026-10-16 升级通道加固】内置的 Ed25519 **公钥**（离线生成，公开无妨、本来就要随程序分发）。
 # 升级源 version.json 必须带一份同目录的 `version.json.sig`（128 个十六进制字符 = 64 字节签名），
@@ -152,7 +181,7 @@ def keep_sleep_allowed():
 # 所以新规矩：**用户离开超过 IDLE_SKIP_S 就不换图，等他回来再换** ——
 # 人不在，换了也没人看；顺带把这段时间的动静降到最低。
 IDLE_SKIP_S = 600       # 10 分钟没有任何键鼠输入 -> 视为"人不在"
-AWAY_RECHECK_S = 300    # 人不在时每 5 分钟回来看一眼（回来就立刻换）
+AWAY_RECHECK_S = 60     # 人不在时每分钟回来看一眼（2026-11-29: 原来 5 分钟，到点会被拖晚 4 分钟）
 # 逃生口: 想让它"人不在也照换"(例如拿它当展示屏), 把环境变量设小或设 0 即可:
 #   MWA_IDLE_SKIP_S=0   -> 永不因空闲跳过
 try:
@@ -270,6 +299,62 @@ def _note(dst, msg):
     try:
         with open(os.path.join(dst, 'wallpaper.log'), 'a', encoding='utf-8') as fp:
             fp.write('%s  %s\n' % (datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
+    except Exception:
+        pass
+    # 2026-11-29 用户「日志必须严格记录故障，不能漏记或者不记」「维修接口必须如实反应问题」：
+    # 守护进程这层（Python）以前只写 wallpaper.log，不写结构化运行日志、也不进错误摘要，
+    # 智能体按接口查错时看不到「换图为什么停了」。这里对齐 core.ps1 的口径：
+    # WARN/ERR 同时进 运行日志.jsonl + 错误摘要.json（告警去重、带次数）。
+    try:
+        lvl = 'INFO'
+        if '[ERR]' in msg or msg.startswith('ERR'):
+            lvl = 'ERROR'
+        elif '[WARN]' in msg or '失败' in msg or '超时' in msg or '不可用' in msg:
+            lvl = 'WARN'
+        _runlog(dst, lvl, msg)
+    except Exception:
+        pass
+
+
+def _runlog(d, level, msg):
+    """结构化运行日志（与 F:\\Harness\\tools\\运行日志.py 同格式）：智能体能直接读。"""
+    ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    rec = {'ts': ts, 'level': level, 'event': msg, 'app': '桌面壁纸', 'src': 'launcher'}
+    try:
+        with open(os.path.join(d, '运行日志.jsonl'), 'a', encoding='utf-8') as fp:
+            fp.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        with open(os.path.join(d, '运行日志.txt'), 'a', encoding='utf-8') as fp:
+            fp.write('%s  [%s] %s\n' % (ts, level, msg))
+    except Exception:
+        pass
+    if level not in ('WARN', 'ERROR'):
+        return
+    try:
+        p = os.path.join(d, '错误摘要.json')
+        items = []
+        try:
+            with open(p, encoding='utf-8') as fp:
+                data = json.load(fp)
+            if isinstance(data, list):
+                items = [x for x in data if isinstance(x, dict) and x.get('msg')]
+            elif isinstance(data, dict):
+                v = data.get('value')
+                if isinstance(v, list):
+                    items = [x for x in v if isinstance(x, dict) and x.get('msg')]
+        except Exception:
+            items = []
+        hit = next((x for x in items if x.get('msg') == msg), None)
+        if hit:
+            hit['hits'] = int(hit.get('hits') or 1) + 1
+            hit['last'] = ts
+        else:
+            items.append({'key': '%s|%s' % (level, msg[:40]), 'level': level, 'msg': msg,
+                          'hits': 1, 'first': ts, 'last': ts})
+        items = items[-30:]
+        tmp = p + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fp:
+            json.dump(items, fp, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
     except Exception:
         pass
 
@@ -703,22 +788,38 @@ def clean_env():
     return env
 
 
-def ps(script, args=(), no_window=True, wait=True):
+def ps(script, args=(), no_window=True, wait=True, timeout=None, env=None):
     cmd = [PS_EXE, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script]
     cmd.extend(args)
     flags = CREATE_NO_WINDOW if no_window else 0
+    run_env = clean_env()
+    if env:
+        run_env.update(env)
     if wait:
-        return subprocess.run(cmd, creationflags=flags, env=clean_env()).returncode
-    return subprocess.Popen(cmd, creationflags=flags, env=clean_env())
+        # 2026-11-29 用户「到时间根本不切换」「日志不能实时记录故障」：到点换图那次调用
+        # 必须带超时 —— 以前 subprocess.run 没有 timeout，core.ps1 里一个挂死的网络请求
+        # 能让守护线程几分钟一声不吭，日志上就是「到点不换、也没有任何报错」。
+        return subprocess.run(cmd, creationflags=flags, env=run_env, timeout=timeout).returncode
+    return subprocess.Popen(cmd, creationflags=flags, env=run_env)
 
 
 def run_cycle(d):
     return ps(os.path.join(d, 'core.ps1'), ['-Cycle'], no_window=True)
 
 
+# 到点换图这一次最多等多久（秒）。core.ps1 自己「先抓本源」硬截止 150 秒，
+# 这里必须再留出收尾余量（选图、落盘、写日志）。2026-11-29 实测：以前写成同一个 150，
+# 硬截止刚到就被守护杀掉 —— core 已抓完却没时间收尾，只好再走本地兜底（157.4 秒才换成），
+# 错误摘要里留下一条「准时换图超时」的假故障。改成 175 秒，给 25 秒收尾。
+QUICK_TIMEOUT_S = 175
+# 抓源失败/超时后，改用「本地库不联网」兜底这一步最多等多久（秒）。
+# 这一步只扫本地文件、不联网，正常 3~10 秒，60 秒足够。
+LOCAL_ONLY_TIMEOUT_S = 60
+
+
 def quick_swap(d):
-    """到点准时换图：core.ps1 -Quick 纯本地选图，绝不联网/下载/删图。成功返回 0。"""
-    return ps(os.path.join(d, 'core.ps1'), ['-Quick'], no_window=True)
+    """到点准时换图：core.ps1 -Quick 到点选图（会先试本模式抓一张，限时限次）。成功返回 0。"""
+    return ps(os.path.join(d, 'core.ps1'), ['-Quick'], no_window=True, timeout=QUICK_TIMEOUT_S)
 
 
 def run_cycle_async(d):
@@ -996,11 +1097,30 @@ def mode_daemon(d):
             if stay_quiet(idle, locked):
                 if not away_logged:
                     if locked:
-                        _note(d, '屏幕已锁，暂停换图，解锁后立刻换')
+                        _note(d, '屏幕已锁，暂停联网抓图，解锁后补抓（到点仍会从本地库换）')
                     else:
-                        _note(d, '用户离开（已空闲 %.0f 分钟），暂停换图，回来再换'
+                        _note(d, '用户离开（已空闲 %.0f 分钟），暂停联网抓图（到点仍会从本地库换）'
                                  % (idle / 60.0))
                     away_logged = True
+                # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」「维修入口必须如实反映问题」：
+                # 原来人不在就整轮跳过，用户看到的就是"到点不动、倒计时归零"（日志虽有"用户离开"，
+                # 但换图这件事确实没发生）。改成：人不在**只是不联网抓图**，到点仍用本地库换一张
+                # （-Quick 带 BW_LOCAL_ONLY=1，只扫本地文件，实测 3 秒、不挡系统休眠）。
+                try:
+                    if (ls is None) or (time.time() >= base):
+                        t_away = time.time()
+                        _note(d, '用户不在但到点: 用本地库换一张(不联网, 最多 %d 秒)' % LOCAL_ONLY_TIMEOUT_S)
+                        rc_away = ps(os.path.join(d, 'core.ps1'), ['-Quick'], no_window=True,
+                                     timeout=LOCAL_ONLY_TIMEOUT_S, env={'BW_LOCAL_ONLY': '1'})
+                        af = read_last_swap(d)
+                        if af is not None and (ls is None or af != ls):
+                            ls = af
+                            _note(d, '用户不在: 本地库已换上（用时 %.1f 秒，上一次推进到 %s）'
+                                     % (time.time() - t_away, af.strftime('%H:%M:%S')))
+                        else:
+                            _note(d, '[WARN] 用户不在且到点: 本地库也没换成（返回码 %s），等回来再换' % rc_away)
+                except Exception as exa:
+                    _note(d, '[ERR] 用户不在时的本地换图失败（%s: %s）' % (type(exa).__name__, exa))
                 # 三个"到点"条件一起往后推, 不然开机/跨天这两个触发会把
                 # hold_until 的 5 分钟觉顶掉 —— 变成人不在时每几秒空跑一轮。
                 away_until = time.time() + AWAY_RECHECK_S
@@ -1038,8 +1158,53 @@ def mode_daemon(d):
                 prev = ls
                 _write_next_swap(d, max(base + LEAD_S, time.time()), 'normal')
                 continue
-            ok = (quick_swap(d) == 0)
+            # 2026-11-29 用户要求「换图停了日志必须当场说」：到点这一轮先记开始，
+            # 之后要么记「换上」，要么记「超时/失败 + 上次/约定时刻」，不留空白期。
+            _note(d, '到点换图: 开始（约定 %s，上一次 %s；等 core.ps1 -Quick 最多 %d 秒）'
+                     % (datetime.datetime.fromtimestamp(swap_at).strftime('%H:%M:%S'),
+                        (ls.strftime('%Y-%m-%d %H:%M:%S') if ls else '无'),
+                        QUICK_TIMEOUT_S))
+            t_swap_start = time.time()
+            try:
+                ok = (quick_swap(d) == 0)
+            except Exception as exq:
+                # 超时 / 起不来都必须当场落一条日志，不许静默 —— 用户要的正是
+                # 「换图停了，日志必须如实说出为什么」。
+                ok = False
+                _maybe_report('准时换图异常', exc=exq, d=d)
+                if isinstance(exq, subprocess.TimeoutExpired):
+                    _note(d, '[ERR] 准时换图超时：core.ps1 -Quick 超过 %d 秒仍未返回，已中止，%d 秒后重试'
+                             % (QUICK_TIMEOUT_S, RETRY_S))
+                else:
+                    _note(d, '[ERR] 准时换图调用失败（%s: %s），%d 秒后重试'
+                             % (type(exq).__name__, exq, RETRY_S))
             after = read_last_swap(d)
+            # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」「图片切换停止，日志必须报出故障」：
+            # 抓源那一步超时/失败时，别把整轮丢给"60 秒后再试" —— 先用本地库兜底把图换掉，
+            # 保证到点一定换；这一步不联网，正常几秒就回来。
+            if (not ok) or (after is None) or (prev is None) or (after == prev):
+                t_fb = time.time()
+                try:
+                    _note(d, '准时换图兜底: 改用本地库(不联网)再试一次，最多 %d 秒' % LOCAL_ONLY_TIMEOUT_S)
+                    envb = dict(os.environ)
+                    envb['BW_LOCAL_ONLY'] = '1'
+                    rc = ps(os.path.join(d, 'core.ps1'), ['-Quick'], no_window=True,
+                            timeout=LOCAL_ONLY_TIMEOUT_S, env=envb)
+                    after_fb = read_last_swap(d)
+                    if rc == 0 and after_fb is not None and (prev is None or after_fb != prev):
+                        _note(d, '准时换图兜底: 已用本地库换上（用时 %.1f 秒，上一次推进到 %s）'
+                                 % (time.time() - t_fb, after_fb.strftime('%Y-%m-%d %H:%M:%S')))
+                        after = after_fb
+                        ok = True
+                    else:
+                        _note(d, '[WARN] 准时换图兜底: 本地库也没换成（返回码 %s，%.1f 秒）'
+                                 % (rc, time.time() - t_fb))
+                except Exception as exf:
+                    _maybe_report('换图兜底异常', exc=exf, d=d)
+                    if isinstance(exf, subprocess.TimeoutExpired):
+                        _note(d, '[ERR] 准时换图兜底超时：本地库兜底超过 %d 秒仍未返回' % LOCAL_ONLY_TIMEOUT_S)
+                    else:
+                        _note(d, '[ERR] 准时换图兜底失败（%s: %s）' % (type(exf).__name__, exf))
             # 跨天/必应当日图的退避照旧维护，别让 compute_target 每轮都判定「立刻到点」。
             if read_last_bing_date(d) == datetime.date.today().strftime('%Y-%m-%d'):
                 daily_fails = 0
@@ -1055,6 +1220,8 @@ def mode_daemon(d):
             if ok and after is not None and (prev is None or after != prev):
                 prev = after
                 hold_until = 0.0
+                _note(d, '到点换图: 完成，用时 %.1f 秒（上一次已推进到 %s）'
+                         % (time.time() - t_swap_start, after.strftime('%Y-%m-%d %H:%M:%S')))
                 # 换图完成即归零重置：倒计时从这一刻重新按间隔走，后台再慢也不影响。
                 _write_next_swap(d, time.time() + gap * 60 + LEAD_S, 'normal')
                 continue
@@ -1062,9 +1229,12 @@ def mode_daemon(d):
             # 倒计时显示「还有多久再试」而不是永远停在 00:00:00。
             hold_until = time.time() + RETRY_S
             _write_next_swap(d, hold_until, 'retry')
-            _note(d, '准时换图失败(本地无可用图), %d 秒后重试, 补货已转后台' % RETRY_S)
+            _note(d, '[WARN] 准时换图失败：约定 %s 该换但没换成（上一次仍是 %s），%d 秒后重试，补货已转后台'
+                     % (datetime.datetime.fromtimestamp(swap_at).strftime('%H:%M:%S'),
+                        (after.strftime('%H:%M:%S') if after else '无'), RETRY_S))
             prev = after
         except Exception as e:
+            _maybe_report('守护循环异常', exc=e, d=d)
             _note(d, '守护进程: 这一轮出错, 已自动继续 (%s: %s)' % (type(e).__name__, e))
             if sleep_watching_stop(stop_file, 60):
                 try:

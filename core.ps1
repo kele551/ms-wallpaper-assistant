@@ -3,6 +3,26 @@
 # 协作: Cindy（只在源码里留档，不出现在界面上）
 param([switch]$Update, [switch]$Cycle, [switch]$Quick, [switch]$DryRun, [string]$PanelReq, [string]$PanelOut, [string]$PanelExport, [string]$PanelJob, [string]$PanelJobArg)
 $global:BWRoot = $PSScriptRoot
+# 2026-11-29 用户「到时间根本不切换」「日志必须严格记录故障，不能漏记或者不记」：
+# 到点换图这一段给一个**硬截止时间**，所有网络调用按剩余时间自己收手 ——
+# 不许任何一个挂死的请求把换图拖住，也不许中间一声不吭。
+$global:BWHardDeadline = $null
+function Get-BwDeadlineLeft {
+  # -1 = 没设截止(后台补货/普通抓取照旧)；>=0 = 还剩几秒。
+  if (-not $global:BWHardDeadline) { return -1 }
+  try { return [int](([datetime]$global:BWHardDeadline - (Get-Date)).TotalSeconds) } catch { return -1 }
+}
+function Get-BwLeftCap([int]$capSec) {
+  # 2026-11-29 实测事故: 到点换图里除了 Get-BwBytes 之外的网络调用(有道翻译 / Nominatim 反查)
+  # 还是固定 10 秒超时、也不看截止 —— 一个候选叠 2~3 次, 43 个候选叠起来就是几分钟静默,
+  # core.ps1 整段跑过 150 秒被守护强杀, 用户看到的就是"到点不动 + 日志空白"。
+  # 统一走这里: 给每个请求的超时套上剩余时间; 剩余 <= 2 秒就干脆不发(返回 0)。
+  $left = Get-BwDeadlineLeft
+  if ($left -lt 0) { if ($capSec -le 0) { return 20 }; return $capSec }
+  if ($left -le 2) { return 0 }
+  if (($capSec -le 0) -or ($left -lt $capSec)) { return [int]$left }
+  return $capSec
+}
 $global:CfgPath = Join-Path $global:BWRoot 'config.json'
 $global:BWLog = Join-Path $global:BWRoot 'wallpaper.log'
 $global:BWState = Join-Path $global:BWRoot 'state.json'
@@ -12,6 +32,79 @@ $global:BWState = Join-Path $global:BWRoot 'state.json'
 $global:BWDlLedger = Join-Path $global:BWRoot 'dl_ledger.log'
 $global:BWDry = [bool]$DryRun
 $ProgressPreference = 'SilentlyContinue'
+# ── 结构化运行日志（2026-11-29 用户定「日志不是单纯记录，要智能体直接调取」）──
+# 与 wallpaper.log 并列落三个文件：
+#   运行日志.jsonl  每行一条 JSON（ts/level/event/msg），512KB 轮转保留 2 份
+#   运行日志.txt    人读顺手版（最近 40 行就是诊断尾）
+#   错误摘要.json   WARN/ERROR 去重台账（同一句话只留一条，带次数与首末时间，最多 30 条）
+$global:BWRunLog = Join-Path $global:BWRoot '运行日志.jsonl'
+$global:BWRunText = Join-Path $global:BWRoot '运行日志.txt'
+$global:BWErrSum = Join-Path $global:BWRoot '错误摘要.json'
+function Rotate-BwRunLog([string]$path, [int]$limitBytes = 512KB) {
+  try {
+    $fi = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if ($fi -and $fi.Length -gt $limitBytes) {
+      $old2 = "$path.2"; $old1 = "$path.1"
+      Remove-Item -LiteralPath $old2 -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $old1) { Move-Item -LiteralPath $old1 -Destination $old2 -Force }
+      Move-Item -LiteralPath $path -Destination $old1 -Force
+    }
+  } catch { }
+}
+function Get-BwErrFlat($node) {
+  # 把摘要文件里可能出现的套娃数组摊平, 只留真正带 key 的条目(空壳、字符串、" " 这类脏东西全丢)
+  $out = @()
+  foreach ($x in @($node)) {
+    if ($x -is [System.Array]) { $out += @(Get-BwErrFlat $x); continue }
+    if ($x -and ($x.PSObject.Properties.Name -contains 'key')) { $out += $x; continue }
+    # 老版本写坏的 {value:[...], Count:n} 壳子: 里面的条目还在, 钻进去捞出来
+    if ($x -and ($x.PSObject.Properties.Name -contains 'value')) {
+      $v = $x.value
+      if ($v -is [System.Array]) { $out += @(Get-BwErrFlat $v) }
+    }
+  }
+  return $out
+}
+function Add-BwErrSummary([string]$level, [string]$msg, [string]$ts) {
+  try {
+    $items = @()
+    if (Test-Path -LiteralPath $global:BWErrSum) {
+      $raw = Get-Content -LiteralPath $global:BWErrSum -Raw -Encoding UTF8
+      if ($raw -and $raw.Trim()) {
+        # 2026-11-29 修: 老写法把整份文件当成一条塞进数组, 反复追加后摘要变成
+        # {"value":[...],"Count":n} 的套娃结构, 智能体/工具读不动。这里摊平重来。
+        $items = @(Get-BwErrFlat ($raw | ConvertFrom-Json))
+      }
+    }
+    $key = ('{0}|{1}' -f $level, ($msg.Substring(0, [Math]::Min(80, $msg.Length))))
+    $hit = $null
+    foreach ($it in $items) { if ($it.key -eq $key) { $hit = $it; break } }
+    if ($hit) {
+      $hit.hits = [int]$hit.hits + 1
+      $hit.last_ts = $ts
+    } else {
+      $items += [pscustomobject]@{ key = $key; level = $level; msg = $msg; hits = 1; first_ts = $ts; last_ts = $ts }
+    }
+    while ($items.Count -gt 30) { $items = @($items | Select-Object -Skip 1) }
+    # 逐条序列化再拼数组: 5.1 的 ConvertTo-Json 遇到空数组/混装会写成 {value,Count} 套娃, 直接拼最稳。
+    $json = '[' + (($items | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 }) -join ',') + ']'
+    Set-Content -LiteralPath $global:BWErrSum -Value $json -Encoding UTF8
+  } catch { }
+}
+function Write-BwRunLog([string]$m, [string]$level) {
+  try {
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $obj = [ordered]@{ ts = $ts; level = $level; event = '日志'; msg = $m }
+    $json = ($obj | ConvertTo-Json -Compress)
+    Rotate-BwRunLog $global:BWRunLog
+    Add-Content -LiteralPath $global:BWRunLog -Value $json -Encoding UTF8
+    Add-Content -LiteralPath $global:BWRunText -Value ('{0}  [{1}] {2}' -f $ts, $level, $m) -Encoding UTF8
+    Rotate-BwRunLog $global:BWRunText
+    if ($level -ne 'INFO' -or $m -match '失败|错误|异常|超时|打不开|连不上') {
+      Add-BwErrSummary $(if ($level -eq 'INFO') { 'WARN' } else { $level }) $m $ts
+    }
+  } catch { }
+}
 # 日志函数：支持 INFO/WARN/ERROR 三级，默认 INFO
 # 用法: Log "消息" 或 Log "消息" "WARN" 或 Log "消息" "ERROR"
 function Log([string]$m, [string]$level = 'INFO') {
@@ -23,6 +116,7 @@ function Log([string]$m, [string]$level = 'INFO') {
   Add-Content -Path $global:BWLog -Value ('{0}  {1}{2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $prefix, $m) -Encoding UTF8
   $fi = Get-Item $global:BWLog -ErrorAction SilentlyContinue
   if ($fi -and $fi.Length -gt 256KB) { Set-Content -Path $global:BWLog -Value (Get-Content $global:BWLog -Tail 200 -Encoding UTF8) -Encoding UTF8 }
+  Write-BwRunLog $m $level.ToUpper()
 }
 # 2026-10-24 (用户要求"读取本机状态别那么慢"): 面板只读接口的短缓存。
 # 状态 2s / 图库 2s / 目录索引 8s; 任何写操作立刻失效(见 Invoke-BwPanelAction)。
@@ -896,7 +990,17 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20) {
   if ($url -match '^http://' -and -not (Test-BwIsLoopbackHttp $url)) { Log ('下载: 拒绝非回环 http:// 地址(只允许 https 或回环 http): ' + $url) 'WARN'; return $null }
   $toMs = 20000
   try { if ($timeoutSec -gt 0) { $toMs = $timeoutSec * 1000 } } catch {}
-  for ($try = 1; $try -le 3; $try++) {
+  # 2026-11-29 用户「到时间根本不切换」「日志必须严格记录故障」：到点换图这一段有硬截止,
+  # 剩余时间不够就按剩余时间收手、**一次都不再重试**(3 次 × 25 秒 = 一个请求挂 75 秒,
+  # 几个候选叠起来就是十几分钟不换图, 而且中间什么都不写日志)。
+  $maxTry = 3
+  $left = Get-BwDeadlineLeft
+  if ($left -ge 0) {
+    if ($left -le 2) { Log ('到点换图: 硬截止已到, 放弃这次请求 -> ' + $url) 'WARN'; return $null }
+    if (($left * 1000) -lt $toMs) { $toMs = [int]($left * 1000) }
+    $maxTry = 1
+  }
+  for ($try = 1; $try -le $maxTry; $try++) {
     try {
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       $req = [System.Net.HttpWebRequest]::Create($url)
@@ -1063,7 +1167,10 @@ function Test-BwUpdateSignature([byte[]]$rawBytes, [string]$source) {
   return $true
 }
 function Get-BwUpdateInfo {
-  param([switch]$Force, [switch]$Offline)
+  # 2026-11-29: -Quiet 给"打开面板就自动查一次更新"这条后台路径用 —— 那种检查是顺手做的,
+  # 连不上 GitHub(国内网络时断时续)不该在日志里刷一条 [WARN], 用户会当成"程序又出错"。
+  # 手动点"检查更新"不带 -Quiet, 失败照样 WARN, 不掩盖真问题。
+  param([switch]$Force, [switch]$Offline, [switch]$Quiet)
   # 2026-10-16 (升级通道加固): 只认"验过签"的缓存。旧版(或之前那份)写的缓存没有 sig_ok 标记,
   # 当没缓存、重新联网验签 —— 否则"删掉 update.json / 读一份旧缓存"就成了跳过验签的后门。
   if (-not $Force -and (Test-Path -LiteralPath $global:BWUpdateFile)) {
@@ -1131,7 +1238,7 @@ function Get-BwUpdateInfo {
       return $j
     } catch { Log ('升级源: ' + $u + ' 的内容解析不了, 试下一个') 'WARN'; continue }
   }
-  Log ('升级源: ' + $urls.Count + ' 个地址全都没成功, 保持上次的结果') 'WARN'
+  Log ('升级源: ' + $urls.Count + ' 个地址全都没成功, 保持上次的结果') $(if ($Quiet) { 'INFO' } else { 'WARN' })
   return $null
 }
 # 执行升级: 只换脚本。返回 $true 表示脚本已经换成新的。
@@ -1392,12 +1499,11 @@ function Invoke-BwScriptUpdate {
     if (-not $Quiet) { Write-Host ('  试运行: 本来会升级到' + $dv + ', 本次什么都不做。') -ForegroundColor DarkGray }
     return $false
   }
-  $info = Get-BwUpdateInfo -Force:$Force
+  $info = Get-BwUpdateInfo -Force:$Force -Quiet:$Quiet
   if (-not $info) {
     if (-not $Quiet) { Write-Host '  连不上升级源(或还没发布升级信息), 稍后再试。' -ForegroundColor Yellow }
     return $false
-  }
-  $local = Get-BwLocalScriptVer
+  }  $local = Get-BwLocalScriptVer
   # 2026-10-05 修: 版本横幅要放在"是否真的需要升级"判断**之后**。
   # 本机脚本比升级源新时(例如刚热更过、而线上还没发新版), 原来会画出
   # `v2.0.8 ====> v2.0.7` 这种"从新指向旧"的箭头, 看着像要降级 —— 用户已经看到过。
@@ -3811,6 +3917,25 @@ function Test-BwPhoneGear([string]$camera, [string]$cats) {
   }
   return $false
 }
+# 2026-11-29 用户「这张图片看着就不清晰」：底片/幻灯片扫描件（器材是扫描仪）原生就不锐 ——
+# 老胶片扫出来颗粒满屏、边缘发虚，像素再大也是糊的（实测 1987 年 Epson V500 扫描件
+# 拉普拉斯方差 1140 甚至比真清晰的雪山图(380)还高，靠粒度指标拦不住，必须认器材）。
+# 只认硬证据：EXIF 器材或页面 "Taken with ..." 分类里出现扫描仪品牌/扫描字样。
+function Test-BwScanGear([string]$camera, [string]$cats) {
+  $sc = '(?i)(\bepson\b|canoscan|coolscan|filmscan|film\s*scanner|slide\s*scanner|\bscanner\b|扫描仪|底片|负片|scanned\s+(negative|film|slide|print))'
+  $cam = [string]$camera
+  # Epson 也做相机(R-D1)，但器材串里带 R-D1 的是数码旁轴，不算扫描件。
+  if ($cam -and $cam -notmatch '(?i)R-D1' -and ($cam -match $sc)) { return $true }
+  $t = [string]$cats
+  if ($t) {
+    foreach ($seg in ($t -split '[/|]')) {
+      if ($seg -match '(?i)taken\s+with|photographs\s+taken\s+with|scanned') {
+        if ($seg -notmatch '(?i)R-D1' -and ($seg -match $sc)) { return $true }
+      }
+    }
+  }
+  return $false
+}
 function Get-BwExifValue($md, [string]$name) {
   if (-not $md) { return '' }
   foreach ($it in @($md)) {
@@ -3899,6 +4024,11 @@ $global:BwZhEngine = 'tencent'
 function Invoke-BwHttpPostJson([string]$url, [string]$json, [int]$timeoutSec = 12) {
   try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    # 2026-11-29: 到点换图期间按剩余时间收手(翻译接口原来固定 12 秒, 两次翻译叠起来几十秒)
+    if ((Get-BwDeadlineLeft) -ge 0) {
+      $timeoutSec = Get-BwLeftCap $timeoutSec
+      if ($timeoutSec -le 0) { return '' }
+    }
     $req = [System.Net.HttpWebRequest]::Create($url)
     $req.Method = 'POST'
     $req.Proxy = $null
@@ -3943,6 +4073,8 @@ function Get-BwZhYoudao([string]$text) {
   if (-not $text) { return '' }
   $q = [uri]::EscapeDataString($text)
   for ($i = 0; $i -lt 3; $i++) {
+    # 2026-11-29: 到点换图硬截止到了就别再调翻译(3 次 × 10 秒叠加会把换图拖死)
+    if ((Get-BwLeftCap 10) -le 0) { return '' }
     $r = Get-BwText ('https://aidemo.youdao.com/trans?q=' + $q + '&from=en&to=zh-CHS') 10
     if ($r) {
       try {
@@ -4010,6 +4142,11 @@ function Get-BwZhText([string]$text, [string]$startZh) {
   # 不靠拆句子硬拼。留空则纯比分数。
   $t = ([string]$text).Trim()
   if (-not $t) { return '' }
+  # 2026-11-29 实测: 13:17:47 读完来源页到 13:19:17 才开始下载, 中间 90 秒全耗在联网翻译
+  # (腾讯 2 次 + 有道 3 次, 每次 10~12 秒再加退避)。到点换图的硬截止期间**不联网翻译**,
+  # 只用离线词典命名; 翻不出来就跳过这张候选、去借库/轮回 —— 到点优先把图换掉,
+  # 翻译与入库交给后台补货(它没有截止, 慢慢翻)。
+  if ((Get-BwDeadlineLeft) -ge 0) { return '' }
   $pref = ''
   if ($startZh) { $pref = ([string]$startZh).Trim() }
   $cacheKey = 'caption2|' + $pref + '|' + $t
@@ -4898,6 +5035,32 @@ function Test-BwPoolChineseName([string]$name, [string]$origname, [string]$desc,
     }
     # 有地理，就按三要素硬判：国家开头 + 具体地点 + 主体，缺一不进池。
     $ok = [bool](Test-BwNameTriad $check '' $geo)
+    if (-not $ok) {
+      # 2026-11-29 用户「队列没有图片」实测根因: 坐标反查/离线表**只认到国家**、给不出城市时,
+      # 「德国」后面就只能接主体(德国的广场/德国的教堂), 三要素里的"具体地点"根本无从可写,
+      # 于是抓多少拒多少 —— 14:48 一轮连抓 5 张全被这套闸门挡在池外, 队列长期 0、库全看过就一直轮回老图。
+      # 口径: geo 只有国家时降级按两要素判(国家开头 + 有画面主体), 有城市时仍走原三要素, 一个字不放松。
+      $cityG = ''
+      try { $cityG = [string](Get-BwGeoCity $geo) } catch { Log ('坐标反查城市失败, 降级按国家+主体判: ' + $_.Exception.Message) 'WARN' }
+      if ((-not $cityG) -or ($cityG.Length -lt 2)) {
+        $cOnly = [bool]($country -and $check.StartsWith($country, [StringComparison]::Ordinal))
+        if ($cOnly) {
+          $hasSubj = $false
+          foreach ($s in $script:BwTriadSubjects) {
+            if ($check.IndexOf($s, [StringComparison]::Ordinal) -ge 0) { $hasSubj = $true; break }
+          }
+          if (-not $hasSubj) {
+            $di = $check.LastIndexOf('的')
+            if ($di -ge 0 -and ($check.Length - $di - 1) -ge 2) { $hasSubj = $true }
+          }
+          if ($hasSubj) {
+            $ok = $true
+            # 自证: 让用户和日志一眼看出这名字只到国家级, 不是漏了地名
+            Log ('命名闸门: 坐标只到国家(无城市), 按「国家+主体」放行 -> ' + $check)
+          }
+        }
+      }
+    }
     if ($ok -and $FixedName) { $FixedName.Value = $check }   # 把补过地名/国家的名字回传，落盘与判定同源
     return $ok
   }
@@ -5082,8 +5245,11 @@ function Get-BwNominatimReverse([string]$gps) {
   $url = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json&accept-language=zh&zoom=14"
   $resp = $null
   try {
+    # 2026-11-29: 到点换图期间按剩余时间收手(Nominatim 原来固定 10 秒、每个候选都调一次)
+    $nmTo = Get-BwLeftCap 5
+    if ($nmTo -le 0) { return '' }
     Start-Sleep -Milliseconds 1100
-    $resp = Invoke-RestMethod -Uri $url -UserAgent $ua -TimeoutSec 10 -UseBasicParsing
+    $resp = Invoke-RestMethod -Uri $url -UserAgent $ua -TimeoutSec $nmTo -UseBasicParsing
   } catch { return '' }
   if (-not $resp -or -not $resp.address) { return '' }
   $addr = $resp.address
@@ -5635,8 +5801,10 @@ function Fetch-BwCommonsPage([string]$sourceLink) {
           '&prop=revisions%7Ccategories&rvprop=content&rvslots=main&cllimit=max&format=json')
   $raw = ''
   for ($try = 0; $try -lt 4; $try++) {
+    if ((Get-BwLeftCap 20) -le 0) { break }
     $raw = Get-BwText $api 20
     if ($raw) { break }
+    if ((Get-BwDeadlineLeft) -ge 0) { if ((Get-BwDeadlineLeft) -le 4) { break } }
     Start-Sleep -Seconds (2 + $try * 3)
   }
   $res = $null
@@ -6340,6 +6508,15 @@ function Get-BwCommonsCandidates([string]$kw) {
     $shot = ''
     if ($ii.extmetadata -and $ii.extmetadata.DateTimeOriginal) { $shot = Get-BwShotDate ([string]$ii.extmetadata.DateTimeOriginal.value) }
     if (-not $shot) { continue }
+    # 2026-11-29 用户「没图片就去找图片」：原图几十 MB 的巨图实测连 90 秒都下不完，
+    # 一张就把整次换图的预算吃光（15:14 那轮 0 新增就是被它拖死的）。口径不变（原始文件
+    # 一个像素都不动），只是不当场下巨图 —— 跳过它继续往后找，命中率才上得来。
+    $rawSizeB = 0
+    try { $rawSizeB = [long]$ii.size } catch { $rawSizeB = 0 }
+    if (($rawSizeB -gt 0) -and ($rawSizeB -gt 28000000)) {
+      Log ('原图过大(' + [int]($rawSizeB / 1048576) + ' MB), 不当场下载, 换下一张: ' + ([string]$p.title -replace '^File:', ''))
+      continue
+    }
     # 标准缩略图 / 超宽图按高度反推的档位 / 超长卷走原图, 见 Get-BwCommonsThumbUrl。
     # 2026-11-08 用户「原汁原味, 原始图片文件一个像素都不动」: 直接取 Commons 页面原图 url,
     # 不再请求 2560/3840 缩略图。尺寸门槛按 API 返回的原始文件宽高(iw/ih)判。
@@ -6378,6 +6555,10 @@ function Get-BwCommonsCandidates([string]$kw) {
     $camVal = Get-BwCameraModel $ii.metadata
     if (Test-BwPhoneGear $camVal ([string]$extra.cats)) {
       Log ('手机品牌器材, 不入池: ' + ([string]$p.title -replace '^File:', '') + ' [' + $camVal + ']')
+      continue
+    }
+    if (Test-BwScanGear $camVal ([string]$extra.cats)) {
+      Log ('底片/扫描仪器材(原生不锐), 不入池: ' + ([string]$p.title -replace '^File:', '') + ' [' + $camVal + ']')
       continue
     }
     $honorVal = Get-BwHonorLabel ([string]$extra.cats)
@@ -6532,6 +6713,14 @@ function Get-BwPicsumCandidates([string]$kw) {
     $shot = ''
     if ($ii.extmetadata -and $ii.extmetadata.DateTimeOriginal) { $shot = Get-BwShotDate ([string]$ii.extmetadata.DateTimeOriginal.value) }
     if (-not $shot) { continue }
+    # 2026-11-29 同万象: 原图几十 MB 的巨图 90 秒都下不完, 一张吃掉整次换图预算。
+    # 口径不变（原始文件一个像素都不动），只是不当场下巨图, 跳过继续找下一张。
+    $rawSizeB = 0
+    try { $rawSizeB = [long]$ii.size } catch { $rawSizeB = 0 }
+    if (($rawSizeB -gt 0) -and ($rawSizeB -gt 28000000)) {
+      Log ('原图过大(' + [int]($rawSizeB / 1048576) + ' MB), 不当场下载, 换下一张: ' + ([string]$p.title -replace '^File:', ''))
+      continue
+    }
     # 与万象同款取图决策: 读 thumburl 里的真实宽度档算裁后有效宽, 不够就走原图。
     # 随拍放宽比例后也会遇到超宽长卷, 不能直接用 2560 宽缩略图(裁完会掉到门槛以下)。
     # 2026-11-08 用户「原汁原味, 原始图片文件一个像素都不动」: 直接取 Commons 页面原图 url,
@@ -6575,6 +6764,10 @@ function Get-BwPicsumCandidates([string]$kw) {
     $camVal = Get-BwCameraModel $ii.metadata
     if (Test-BwPhoneGear $camVal ([string]$extra.cats)) {
       Log ('手机品牌器材, 不入池: ' + ([string]$p.title -replace '^File:', '') + ' [' + $camVal + ']')
+      continue
+    }
+    if (Test-BwScanGear $camVal ([string]$extra.cats)) {
+      Log ('底片/扫描仪器材(原生不锐), 不入池: ' + ([string]$p.title -replace '^File:', '') + ' [' + $camVal + ']')
       continue
     }
     $honorVal = Get-BwHonorLabel ([string]$extra.cats)
@@ -6758,9 +6951,11 @@ function Get-BwSrcStatusLine([string]$key) {
 # ---- 单个源的抓取 ----
 # 与 Invoke-SpotlightFetch 同一套闸门与记账, 但**单源独立**: 一个源失败只写一行日志,
 # 不影响别的源、更不影响换图(失败隔离)。
-function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap) {
+function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap, [int]$MaxTries = 0, [int]$MaxSeconds = 0) {
   # -Force     : 不受"自动补新图"开关限制(用户明确要求 / 恢复模式)
   # -IgnoreCap : 不受这个源的库容上限限制(只有"库整个空了"的补救路径才传)
+  # -MaxTries  : 单轮最多试几次(2026-11-29 加: 到点换图前的"先抓本源"必须限次,
+  #              不然池子抽干后一次换图能翻二十多个候选、拖上十几二十分钟)
   $out = @()
   $def = Get-BwSrcDef $key
   if (-not $def) { return @() }
@@ -6880,7 +7075,13 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
     $cands = @()
     $usedKw = 0
     $maxTries = [Math]::Max($count * 6, 24)
+    if ($MaxTries -gt 0) { $maxTries = [Math]::Min($maxTries, $MaxTries) }
+    $swStart = Get-Date
+    $overTime = $false
     while (($ok -lt $count) -and ($tries -lt $maxTries) -and ($usedKw -le $kws.Count)) {
+      if ($MaxSeconds -gt 0) {
+        if (((Get-Date) - $swStart).TotalSeconds -ge $MaxSeconds) { $overTime = $true; break }
+      }
       if ($cands.Count -eq 0) {
         if ($usedKw -ge $kws.Count) { break }
         $kw = [string]$kws[($ki + $usedKw) % $kws.Count]
@@ -6896,6 +7097,15 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
       $cd = $cands[0]
       $cands = @($cands | Select-Object -Skip 1)
       $tries++
+      # 2026-11-29 用户「日志必须严格记录故障，不能漏记或者不记」：
+      # 每张候选都留一行进度(只在到点换图这种带硬截止的场合写, 后台补货不刷屏),
+      # 一旦哪张卡住, 日志停在"第 N 张 读页面开始"就一眼看出是它, 不用再猜。
+      $onTime = ((Get-BwDeadlineLeft) -ge 0)
+      if ($onTime) {
+        if ((Get-BwDeadlineLeft) -le 2) { $overTime = $true; Log ('抓源[' + [string]$def.Name + ']: 硬截止已到, 收手(已试 ' + $tries + ' 张)') 'WARN'; break }
+        $elT = [math]::Round(((Get-Date) - $swStart).TotalSeconds, 1)
+        Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: ' + (([string]$cd.title) -replace '^File:', '') + ' (已用 ' + $elT + ' 秒, 剩 ' + (Get-BwDeadlineLeft) + ' 秒)')
+      }
       $token = Get-BwSrcKeyToken $key ([string]$cd.id)
       if (-not $token) { continue }
       if ($haveKeys.ContainsKey([string]$token)) { $skip++; Start-Sleep -Milliseconds 300; continue }
@@ -6937,7 +7147,11 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
       $original = [string]$asset.origname
       if (-not $original) { $original = [string]$asset.title }
       $page = $null
-      try { $page = Fetch-BwCommonsPage ([string]$asset.link) } catch {}
+      try {
+        if ($onTime) { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 读来源页开始(剩 ' + (Get-BwDeadlineLeft) + ' 秒)') }
+        $page = Fetch-BwCommonsPage ([string]$asset.link)
+        if ($onTime) { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 读来源页完成(剩 ' + (Get-BwDeadlineLeft) + ' 秒)') }
+      } catch { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 读来源页失败: ' + $_.Exception.Message) 'WARN' }
       # 2026-11-12 修复：Flickr 导入的图 wikitext {{Information|description=}} 常为空，
       # Fetch-BwCommonsPage 会退回分类拼凑("October 2024 solar storms in Oregon")，
       # 而 extmetadata.ImageDescription(候选阶段已抓成 $asset.desc) 才有真正描述
@@ -6957,7 +7171,19 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
       }
       $nameText = $original + ' ' + [string]$page.desc + ' ' + [string]$page.cats
       $caption = $null
-      try { $caption = Get-BwPageCaption $original ([string]$page.desc) ([string]$page.cats) } catch {}
+      try {
+        if ($onTime) { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 命名/闸门开始(剩 ' + (Get-BwDeadlineLeft) + ' 秒)') }
+        # 2026-11-29 实测：13:17:47 读完来源页、13:19:17 才开始下载 —— 中间 90 秒全花在命名/闸门上
+        # (页面标题、离线词典成句、中文名终检)，完全不看截止。剩不到 25 秒就别再折腾这张了，
+        # 直接收手走借库/轮回复用，保证到点换图。
+        if ($onTime -and (Get-BwDeadlineLeft) -le 25) {
+          $overTime = $true
+          Log ('抓源[' + [string]$def.Name + ']: 硬截止已到(剩 ' + (Get-BwDeadlineLeft) + ' 秒), 这张不再命名/下载, 收手') 'WARN'
+          break
+        }
+        $caption = Get-BwPageCaption $original ([string]$page.desc) ([string]$page.cats)
+        if ($onTime) { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 命名/闸门完成(剩 ' + (Get-BwDeadlineLeft) + ' 秒)') }
+      } catch { Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 命名/闸门失败: ' + $_.Exception.Message) 'WARN' }
       # 2026-11-12 坐标反查提前: 命名阶段就要用GPS, 不能等闸门。
       $gpsVal = [string]$asset.gps
       if (-not $gpsVal) { try { $gpsVal = Get-BwCatCoord ([string]$asset.cats) } catch {} }
@@ -7031,9 +7257,22 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
       # 单张下载: 超时 $toSec 秒(默认 20, 可配), 宽度不到门槛 / 宽高比不达标的不落盘。
       # 真实分辨率由 Save-BwFile 用 System.Drawing 量, 写进日志与图片元数据。
       # -TotalDeadline: 新图源走"总时长硬期限"(慢图床到点就放弃), 必应/聚焦那条路不传这个开关。
+      if ($onTime) {
+        if ((Get-BwDeadlineLeft) -le 15) {
+          $overTime = $true
+          Log ('抓源[' + [string]$def.Name + ']: 硬截止已到(剩 ' + (Get-BwDeadlineLeft) + ' 秒), 这张不下载, 收手') 'WARN'
+          break
+        }
+        Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 下载开始(剩 ' + (Get-BwDeadlineLeft) + ' 秒)')
+      }
       $got = Save-BwFile -urls @([string]$asset.url) -path $path -meta $m -MaxBytes $global:BWSrcMaxBytes `
                           -TimeoutSec $toSec -MinWidth ([int]$gate.MinWidth) -MinAspect ([double]$gate.MinAspect) -MaxAspect ([double]$gate.MaxAspect) -Crop169MinWidth ([int]$gate.Crop169MinWidth) -TotalDeadline
       $dlSt = [string]$global:BWLastDlStatus
+      if ($onTime) {
+        $dlR = '成功'
+        if (-not $got) { if ($dlSt) { $dlR = $dlSt } else { $dlR = '失败' } }
+        Log ('抓源[' + [string]$def.Name + '] 第 ' + $tries + ' 张: 下载结束 -> ' + $dlR + ' (剩 ' + (Get-BwDeadlineLeft) + ' 秒)')
+      }
       if ($got) {
         # 新图已用自己的 Commons 页面通过三要素终检，磁盘名与内嵌译名同源；
         # 不再调用旧图补名路径覆盖它。旧库的待补记录仍由后台扫描分批处理。
@@ -7092,6 +7331,7 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
         $extra += ', 画质门槛筛掉 ' + $qskip + ' 张(宽<' + [int]$gate.MinWidth + ' 或比例不在 ' + [double]$gate.MinAspect + '~' + [double]$gate.MaxAspect + ' 之间)'
       }
     }
+    if ($overTime) { $extra += ', 到时限(超过 ' + $MaxSeconds + ' 秒)收手' }
     if (($ok -eq 0) -and ($skip -eq 0) -and ($tries -eq 0)) {
       Log ([string]$def.Name + ' 抓取: 一个候选都没拿到(网络或接口异常, 不影响别的源)') 'WARN'
     } elseif ([string]$rec.mode -eq 'pool_end') {
@@ -7618,6 +7858,193 @@ function Get-BwUsedKeys($s) {
   }
   return $used
 }
+# ==================== 图池维护: 看过的清出去 / 不够就补 (2026-11-29 用户要求) ====================
+# 用户原话:「看过的图片不会清理吗? 不会补图片吗?」
+# 口径(与换图挑选共用同一份 Get-BwUsedKeys, 不许另立判据):
+#   · 一个库「没看过的」少于 pool_min_fresh 张时才整理: 把**最久没看过**的那批移进
+#     本库自己的「已看过」子目录 —— 不删除、可还原、不再参与轮换;
+#     池里只留 pool_keep_seen 张看过的图, 当断网时的轮回底子(没图换比重复严重)。
+#   · 池里文件太少(< pool_keep_seen + 2 张)时, 从「已看过」搬回最久没看过的补位(零下载)。
+#   · 整理完没看过的仍不够 -> 转后台补新图(Start-BwBackfill, 异步, 不拖慢换图)。
+#   · 每一步都写日志 —— 用户定死「维修入口必须如实记录, 不许静默」。
+function Get-BwPoolMinFresh {
+  $v = 12
+  try { $c = Get-BwConfig; if ($c.PSObject.Properties['pool_min_fresh']) { $v = [int]$c.pool_min_fresh } } catch { Log ('读配置 pool_min_fresh 失败, 用默认 12: ' + $_.Exception.Message) 'WARN' }
+  if ($v -lt 4) { $v = 4 }
+  if ($v -gt 60) { $v = 60 }
+  return $v
+}
+function Get-BwPoolKeepSeen {
+  $v = 12
+  try { $c = Get-BwConfig; if ($c.PSObject.Properties['pool_keep_seen']) { $v = [int]$c.pool_keep_seen } } catch { Log ('读配置 pool_keep_seen 失败, 用默认 12: ' + $_.Exception.Message) 'WARN' }
+  if ($v -lt 2) { $v = 2 }
+  if ($v -gt 40) { $v = 40 }
+  return $v
+}
+function Get-BwPoolSeenFolder([string]$dir) {
+  if (-not $dir) { return '' }
+  return (Join-Path $dir '已看过')
+}
+# 把一张图移进本库的「已看过」子目录(不删)。重名加时间后缀; 连搬都搬不动才退回老办法。
+function Move-BwToPoolSeen([string]$path, [string]$dir) {
+  if (-not $path) { return $false }
+  if (-not (Test-Path -LiteralPath $path)) { return $false }
+  $d2 = Get-BwPoolSeenFolder $dir
+  if (-not $d2) { return (Move-BwToRecycle $path) }
+  [void](New-BwDir $d2)
+  $leaf = Split-Path $path -Leaf
+  $dst = Join-Path $d2 $leaf
+  if (Test-Path -LiteralPath $dst) {
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+    $ext = [System.IO.Path]::GetExtension($leaf)
+    $dst = Join-Path $d2 ($base + '_' + (Get-Date -Format 'yyyyMMddHHmmss') + $ext)
+  }
+  try {
+    Move-Item -LiteralPath $path -Destination $dst -ErrorAction Stop
+    return $true
+  } catch {}
+  return (Move-BwToRecycle $path)
+}
+# 一个库的现状: 总共几张 / 没看过的几张 / 看过的几张(File 对象)。
+function Get-BwPoolStat($s, [string]$dir) {
+  $files = @()
+  if ($dir -and (Test-Path -LiteralPath $dir)) {
+    $files = @(Get-ChildItem -LiteralPath $dir -File -Filter *.jpg -ErrorAction SilentlyContinue)
+  }
+  $used = Get-BwUsedKeys $s
+  $fresh = @()
+  $seen = @()
+  foreach ($f in $files) {
+    $k = Get-BwNameKey $f.Name
+    if ($k -and (-not $used.ContainsKey([string]$k))) { $fresh += $f } else { $seen += $f }
+  }
+  return [PSCustomObject]@{ Dir = $dir; Files = $files; Fresh = $fresh; Seen = $seen; FreshCount = $fresh.Count; SeenCount = $seen.Count; Total = $files.Count }
+}
+# 整理一个库: 没看过的不足阈值时, 把最久没看过的「看过图」移进「已看过」。返回移走张数。
+function Invoke-BwPoolTidy($s, [string]$dir, [string]$label) {
+  if (-not $dir) { return 0 }
+  if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+  $st = Get-BwPoolStat $s $dir
+  if ($st.Total -le 0) { return 0 }
+  $minFresh = Get-BwPoolMinFresh
+  if ($st.FreshCount -ge $minFresh) { return 0 }
+  $keepSeen = Get-BwPoolKeepSeen
+  # 当前正在显示的那张、收藏的图都不能动
+  $curKey = ''
+  if ($s.last_wall) { $curKey = Get-BwNameKey (Split-Path ([string]$s.last_wall) -Leaf) }
+  $favKeys = @{}
+  foreach ($fn in @(Get-BwFav $s)) {
+    if (-not $fn) { continue }
+    $favKeys[[string]$fn] = $true
+    $fk = Get-BwNameKey ([string]$fn)
+    if ($fk) { $favKeys[[string]$fk] = $true }
+  }
+  $hat = $null
+  try { $hat = Get-BwHistAt $s } catch { $hat = $null }
+  # 排序键先算成一张表(完整路径 -> 上次换上时刻), 再按它排。
+  # 不用内嵌 try/catch 的 Sort-Object 表达式: PowerShell 解析器认不了脚本块里的 try。
+  $keyTime = @{}
+  foreach ($f in @($st.Seen)) {
+    $t = [datetime]::MinValue
+    $k = Get-BwNameKey $f.Name
+    if ($hat -and $k -and $hat.ContainsKey([string]$k)) {
+      try { $t = [datetime]::ParseExact([string]$hat[[string]$k], 'yyyy-MM-dd HH:mm:ss', $null) } catch { $t = [datetime]::MinValue }
+    }
+    $keyTime[[string]$f.FullName] = $t
+  }
+  $cand = @($st.Seen | Where-Object {
+      $k = Get-BwNameKey $_.Name
+      ($k -ne $curKey) -and (-not $favKeys.ContainsKey([string]$k)) -and (-not $favKeys.ContainsKey([string]$_.Name))
+    })
+  $cand = @($cand | Sort-Object -Property @{ Expression = { $keyTime[[string]$_.FullName] } })
+  $over = $cand.Count - $keepSeen
+  if ($over -le 0) {
+    Log ('图池整理[' + $label + ']: 池里 ' + $st.Total + ' 张, 没看过的 ' + $st.FreshCount + ' 张(<' + $minFresh + '), 可移的看过图只有 ' + $cand.Count + ' 张(要留 ' + $keepSeen + ' 张做断网轮换), 这次不动')
+    return 0
+  }
+  $plan = @($cand | Select-Object -First $over)
+  # 试运行也必须有结论行(用户定死「日志不许空白、不许只打半句」): 说清本来要移几张、留几张
+  if ($global:BWDry) {
+    $names = (@($plan | ForEach-Object { $_.Name }) | Select-Object -First 3) -join ', '
+    Log ('试运行[图池整理][' + $label + ']: 池里 ' + $st.Total + ' 张, 没看过的 ' + $st.FreshCount + ' 张(<' + $minFresh + '), 本应把 ' + $plan.Count + ' 张已看过的移进本库「已看过」, 池里留 ' + ($st.Total - $plan.Count) + ' 张(示例: ' + $names + ')')
+    return 0
+  }
+  $moved = 0
+  $failed = 0
+  foreach ($f in $plan) {
+    if (Move-BwToPoolSeen $f.FullName $dir) { $moved++ } else { $failed++ }
+  }
+  $tail = ''
+  if ($failed -gt 0) { $tail = ', 另有 ' + $failed + ' 张没搬动(下一轮再试)' }
+  Log ('图池整理[' + $label + ']: 池里 ' + $st.Total + ' 张, 没看过的 ' + $st.FreshCount + ' 张(<' + $minFresh + ') -> 把 ' + $moved + ' 张已看过的移进本库「已看过」(不删、可还原), 池里留 ' + ($st.Total - $moved) + ' 张' + $tail)
+  return $moved
+}
+# 池子太瘦(文件不够)时, 从本库「已看过」搬回最久没看过的几张补位(零下载)。返回搬回张数。
+function Invoke-BwPoolRestore($s, [string]$dir, [string]$label) {
+  if (-not $dir) { return 0 }
+  if (-not (Test-Path -LiteralPath $dir)) { return 0 }
+  # 2026-11-29 实测: 补位阈值不能和整理保留数贴太近 —— 整理留 12 张、补位又想补到 14 张,
+  # 两边一轮一轮互相搬(移 2 张又搬回 1 张), 文件白挪、日志全是噪音。
+  # 补位只在"池里少于 keepSeen-2 张"时动(留 2 张缓冲), 整理后的池子绝不会立刻触发它。
+  $want = (Get-BwPoolKeepSeen) - 2
+  if ($want -lt 3) { $want = 3 }
+  $curN = @(Get-ChildItem -LiteralPath $dir -File -Filter *.jpg -ErrorAction SilentlyContinue).Count
+  if ($curN -ge $want) { return 0 }
+  $d2 = Get-BwPoolSeenFolder $dir
+  if (-not (Test-Path -LiteralPath $d2)) { return 0 }
+  $hat = $null
+  try { $hat = Get-BwHistAt $s } catch { $hat = $null }
+  $files = @(Get-ChildItem -LiteralPath $d2 -File -Filter *.jpg -ErrorAction SilentlyContinue)
+  $keyTime = @{}
+  foreach ($f in $files) {
+    $t = [datetime]::MinValue
+    $k = Get-BwNameKey $f.Name
+    if ($hat -and $k -and $hat.ContainsKey([string]$k)) {
+      try { $t = [datetime]::ParseExact([string]$hat[[string]$k], 'yyyy-MM-dd HH:mm:ss', $null) } catch { $t = [datetime]::MinValue }
+    }
+    $keyTime[[string]$f.FullName] = $t
+  }
+  $ord = @($files | Sort-Object -Property @{ Expression = { $keyTime[[string]$_.FullName] } })
+  $need = $want - $curN
+  $plan = @($ord | Select-Object -First $need)
+  if ($global:BWDry) {
+    if ($plan.Count -gt 0) { Log ('试运行[图池补位][' + $label + ']: 池里只剩 ' + $curN + ' 张, 本应从「已看过」搬回 ' + $plan.Count + ' 张') }
+    return 0
+  }
+  $back = 0
+  foreach ($f in $plan) {
+    $dst = Join-Path $dir $f.Name
+    if (Test-Path -LiteralPath $dst) { continue }
+    try { Move-Item -LiteralPath $f.FullName -Destination $dst -ErrorAction Stop; $back++ } catch { Log ('图池补位[' + $label + ']: 搬回失败 ' + $f.Name + ' - ' + $_.Exception.Message) }
+  }
+  if ($back -gt 0) { Log ('图池补位[' + $label + ']: 池里只剩 ' + $curN + ' 张 -> 从「已看过」搬回 ' + $back + ' 张(零下载)') }
+  return $back
+}
+# 一个模式的库做完整维护: 整理 + 补位 + 后台补新图。返回整理搬走的张数。
+# -NoRefill: 调用方紧接着自己就要抓新图(到点换图), 不再另起后台补货, 免得两处同时抓同一个源。
+function Invoke-BwPoolMaintain($s, [string]$mode, [string]$label, [switch]$NoRefill) {
+  $c = Get-BwConfig
+  $dir = ''
+  if ($mode -eq 'focus') { $dir = [string]$c.spotlight_save_dir }
+  elseif ($mode -eq 'bing') { $dir = [string]$c.bing_save_dir }
+  else { try { $dir = Get-BwSrcDir $c $mode } catch { $dir = '' } }
+  if (-not $dir) { return 0 }
+  $moved = 0
+  try { $moved = Invoke-BwPoolTidy $s $dir $label } catch { Log ('图池整理异常[' + $label + ']: ' + $_.Exception.Message) 'WARN' }
+  try { [void](Invoke-BwPoolRestore $s $dir $label) } catch { Log ('图池补位异常[' + $label + ']: ' + $_.Exception.Message) 'WARN' }
+  # 整理完还是不够没看过的 -> 后台补新图。人不在/断网(BW_LOCAL_ONLY=1)时不联网; 必应按日一换不掺和。
+  if ((($env:BW_LOCAL_ONLY -ne '1') -and ($mode -ne 'bing') -and (-not $NoRefill))) {
+    try {
+      $fresh = (Get-BwPoolStat $s $dir).FreshCount
+      $minFresh = Get-BwPoolMinFresh
+      if ($fresh -lt $minFresh) {
+        Log ('图池补图[' + $label + ']: 没看过的只有 ' + $fresh + ' 张(<' + $minFresh + '), 已转后台补新图(不拖慢这次换图)')
+        Start-BwBackfill 3 -Mode $mode -ForceDue
+      }
+    } catch { Log ('图池补图异常[' + $label + ']: ' + $_.Exception.Message) 'WARN' }
+  }
+  return $moved
+}
 function Sync-BwQueue($s) {
   $c = Get-BwConfig
   $dir = $c.spotlight_save_dir
@@ -7905,6 +8332,15 @@ function Invoke-BwSwap($s, [DateTime]$now, [string]$why) {
   Log ($why + ' -> ' + $f.Name + ' (ok=' + $ok + '; 队列还剩 ' + @($s.queue | Where-Object { $_ }).Count + ' 张)')
   # 库超上限就顺手淘汰看过的最老的(移进回收站, 能还原)
   [void](Trim-BwLibrary $s)
+  # 2026-11-29 换完一张顺手维护池子(用户「看过的图片不会清理吗? 不会补图片吗?」):
+  # 看过的移进本库「已看过」(不删可还原), 池子瘦了自动补位; 补新图交给下面的队列低水位逻辑, 不重复抓。
+  try {
+    $swMode = Get-BwMode
+    if ($swMode -ne 'bing') {
+      $swTag = switch ($swMode) { 'focus' {'聚焦库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+      [void](Invoke-BwPoolMaintain $s $swMode $swTag -NoRefill)
+    }
+  } catch { Log ('换图后图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
   # v1.6.5: 队列快空(剩 2 张或更少)就提前后台补一整批 —— 补货在后台跑,
   # 等下次换图时新图已经躺在库里, 前台零等待。
   # 库被清空时不论 auto_fetch 开关都补 (恢复模式)。
@@ -8509,6 +8945,16 @@ function Sweep-BwBadImages {
 # 两个都设: Timeout 管"连不上/不回响应头", ReadWriteTimeout 管"连上了但一直不给数据",
 # 循环里的 deadline 管"一直在给、但给得太慢"。
 function Save-BwUrlToFile([string]$u, [string]$tmp, [int]$TimeoutSec) {
+  # 2026-11-29 到点换图的硬截止也管下载: 剩余时间不够就按剩余时间收手(最长 90 秒也砍掉)。
+  $left = Get-BwDeadlineLeft
+  if ($left -ge 0) {
+    if ($left -le 2) {
+      Log ('到点换图: 硬截止已到, 放弃这次下载 -> ' + $u) 'WARN'
+      throw (New-Object System.Net.WebException ('到点换图: 硬截止已到, 放弃下载'))
+    }
+    if ($left -lt $TimeoutSec) { $TimeoutSec = [int]$left }
+    if ($TimeoutSec -lt 3) { $TimeoutSec = 3 }
+  }
   $req = $null; $resp = $null; $st = $null; $fs = $null
   try {
     $req = [System.Net.HttpWebRequest]::Create($u)
@@ -8537,11 +8983,55 @@ function Save-BwUrlToFile([string]$u, [string]$tmp, [int]$TimeoutSec) {
     if ($resp) { $resp.Dispose() }
   }
 }
+# 2026-11-29: 单图下载加一层「瞬断重试」。
+# 起因: 维基/图床偶尔一来就把连接掐断("基础连接已经关闭: 发送时发生错误"),
+# 一次失败就让整轮换图往后拖十几分钟(实测约定 11:25 那次拖到 11:40 才换上)。
+# 口径: 只重试「对端断开」这一档, 超时不重试(慢图床越重试越慢); 每张最多 3 次, 间隔 2s / 4s。
+# 失败的尝试照实写日志(看得见), 三次都断才按原来的失败处理往上抛。
+function Test-BwTransientNetErr($ex) {
+  $guard = 0
+  while ($ex -and ($guard -lt 6)) {
+    $guard++
+    if ($ex -is [System.Net.WebException]) {
+      $st = $ex.Status
+      if ($st -eq [System.Net.WebExceptionStatus]::Timeout) { return $false }
+      if (($st -eq [System.Net.WebExceptionStatus]::ConnectionClosed) -or
+          ($st -eq [System.Net.WebExceptionStatus]::KeepAliveFailure) -or
+          ($st -eq [System.Net.WebExceptionStatus]::ReceiveFailure)) { return $true }
+    }
+    $em = [string]$ex.Message
+    if ($em -match '(?i)基础连接已经关闭|连接被意外关闭|远程主机强迫关闭|ConnectionClosed|发送时发生错误|prematurely') { return $true }
+    $ex = $ex.InnerException
+  }
+  return $false
+}
+function Invoke-BwDownloadRetry([string]$u, [string]$tmp, [int]$TimeoutSec, [switch]$TotalDeadline) {
+  $maxTry = 3
+  for ($n = 1; $n -le $maxTry; $n++) {
+    try {
+      if ($TotalDeadline) {
+        # 走这条路的图源: 总时长硬期限, 慢图床到点就放弃(见 Save-BwUrlToFile 上面的说明)
+        [void](Save-BwUrlToFile $u $tmp $TimeoutSec)
+      } else {
+        # 必应 / 聚焦 / 归档: **一行没动**, 还是老样子(它们本来就快)
+        Invoke-WebRequest -Uri $u -OutFile $tmp -TimeoutSec $TimeoutSec -UseBasicParsing
+      }
+      return
+    } catch {
+      if (($n -ge $maxTry) -or (-not (Test-BwTransientNetErr $_.Exception))) { throw }
+      Log ('下载瞬断(对端关闭连接), 第 ' + $n + ' 次重试: ' + (Split-Path $tmp -Leaf))
+      Remove-BwFile $tmp
+      Start-Sleep -Seconds (2 * $n)
+    }
+  }
+}
 # 2026-11-08: 清晰度(模糊)闸门 —— 技术达标(分辨率够)但糊/抖动/失焦的图挡在入库前。
 # 用拉普拉斯方差(Laplacian variance)当模糊度量: 边缘越锐、方差越大; 运动模糊/失焦的方差塌到很低。
 # 图先缩到长边 512 算, 既快又把"原图尺寸不同"带来的量纲差抹平, 阈值好定。
-$global:BWBlurMin = 100  # 清晰度闸门: 拉普拉斯方差低于此值的"糊/失焦"图不入库。标定: 池内 35 张清晰图方差最低 210,
-                          #   严重糊图(1/16 降采样级)塌到 50~120, 故 100 能拦严重糊图又不误杀清晰风景图。调参只动这一行。
+$global:BWBlurMin = 400  # 清晰度闸门: 拉普拉斯方差低于此值的"糊/失焦/低细节"图不入库。
+                          #   2026-11-29 用户「万象和随拍有些图片真的像素太低」：原来 100 只拦严重糊图，
+                          #   实测两库 82 张里 5 张明显发虚（147 / 176 / 182 / 269 / 345，雾天手机照、
+                          #   柔焦雪山、隔玻璃拍的标本），设 400 正好清这 5 张，其余 77 张（最低 440）全保留。
 $global:BWDarkLumaMin = 50  # 极暗闸门(2026-11-22): 平均亮度低于此值的图不入库。用户口径: 亮度<50 观感发虚。
                             #   标定: 用户清除的暗场图亮度 37~58; 现存清晰夜景 58~62 不受影响。调参只动这一行。
 # 2026-11-22 补充「暗闷图」闸门: 水下老照片那种"不糊但发闷"(锐度尚可比纯糊图高, 但画面暗+低对比+发虚)。
@@ -8657,6 +9147,12 @@ function Save-BwFile([string[]]$urls, [string]$path, [hashtable]$meta = $null, [
     $global:BWLastDlStatus = 'phone'
     return $false
   }
+  # 2026-11-29: 底片/扫描仪器材同理 —— 原生不锐，扫出来颗粒满屏，不占库容。
+  if ($meta -and (Test-BwScanGear ([string]$meta.camera) ([string]$meta.cats))) {
+    Log ('底片/扫描仪器材(原生不锐), 不落盘: ' + (Split-Path $path -Leaf) + ' [' + [string]$meta.camera + ']')
+    $global:BWLastDlStatus = 'scan'
+    return $false
+  }
   # 先落地成 .part, 确认是张能用的图再改名进库。
   # 以前直接写到目标名: 下载到一半被截断 / 拿到的是 HTML 错误页(同样超过 100KB),
   # 半成品会留在图库里, 被计入库容, 甚至被挑去设为壁纸 —— 桌面直接黑掉或花掉。
@@ -8664,13 +9160,8 @@ function Save-BwFile([string[]]$urls, [string]$path, [hashtable]$meta = $null, [
   Remove-BwFile $tmp
   foreach ($u in $urls) {
     try {
-      if ($TotalDeadline) {
-        # 走这条路的图源: 总时长硬期限, 慢图床到点就放弃(见 Save-BwUrlToFile 上面的说明)
-        [void](Save-BwUrlToFile $u $tmp $TimeoutSec)
-      } else {
-        # 必应 / 聚焦 / 归档: **一行没动**, 还是老样子(它们本来就快)
-        Invoke-WebRequest -Uri $u -OutFile $tmp -TimeoutSec $TimeoutSec -UseBasicParsing
-      }
+      # 下载（对端偶发截断时会自动重试，见 Invoke-BwDownloadRetry）
+      Invoke-BwDownloadRetry $u $tmp $TimeoutSec -TotalDeadline:$TotalDeadline
       if ((Get-Item $tmp -ErrorAction SilentlyContinue).Length -gt 100KB) {
         # 2026-10-09: 可选的大小上限(给将来的图源用)。有的源条目挂着几十 MB 的原图,
         # 当壁纸没意义还白占盘; 超过上限的就地丢弃、换下一个地址(和"截断"一个处理法)。
@@ -9280,6 +9771,38 @@ function Invoke-BwUpdate {
   } catch { Log ('巡检异常: ' + $_.Exception.Message) }
 }
 
+# ---- 还能换几张：面板「队列剩余」与心跳共用同一个口径 ----
+# 2026-11-29 用户「所有模式都必须显示队列数字，不能显示都是空，没有图片就去找图片」：
+# 队列数字必须**真实**。真实可换数 = 本模式库里除正在显示那张以外的全部 —— 没看过的先换，
+# 全看过了就轮回复用「最久没换过的一张」，两条路能换的都是这同一批图。
+# 以前只数「没看过的」，四个库全看过时永远显示 0，看着像"没图、到点不会换"，是假象；
+# 数字为 0 才是真的库里一张能换的都没有（那时补货链路会去抓新图）。
+function Get-BwSwapLeft($s, $c) {
+  $n = 0; $fresh = 0
+  try {
+    if (-not $c) { $c = Get-BwConfig }
+    if (-not $s) { $s = Get-BwState }
+    $m = Get-BwMode
+    $files = @()
+    if ($m -eq 'commons') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
+    elseif ($m -eq 'picsum') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+    elseif ($m -eq 'bing') { $files = @(Get-ChildItem -LiteralPath $c.bing_save_dir -Filter *.jpg -ErrorAction SilentlyContinue) }
+    else { $files = @(Get-BwSpotlightAll) }
+    $seen = @{}
+    foreach ($h in @($s.history)) { if ($h) { $seen[[string]$h] = $true } }
+    $curKey = ''
+    try { if ($s.last_wall) { $curKey = Get-BwNameKey (Split-Path ([string]$s.last_wall) -Leaf) } } catch { Log ('读当前壁纸名失败: ' + $_.Exception.Message) 'WARN' }
+    foreach ($f in $files) {
+      $k = Get-BwNameKey $f.Name
+      if (-not $k) { continue }
+      if ($curKey -and ($k -eq $curKey)) { continue }   # 正在桌面上的这张不算"还能换"
+      if (-not $seen.ContainsKey($k)) { $fresh++ }
+      $n++
+    }
+  } catch { $n = 0; $fresh = 0 }
+  return [PSCustomObject]@{ Left = $n; Fresh = $fresh }
+}
+
 # ---- 心跳: 每轮结束留一行状态 ----
 # 目的: 万一半夜出问题(壁纸不换了 / 队列卡住 / 库空了), 第二天翻日志就能一眼看出
 # "它到底还在不在跑、当时是什么状态", 不用去猜。一次轮换一行, 一天约 48 行。
@@ -9296,7 +9819,8 @@ function Write-BwHeartbeat {
     try { [void](Trim-BwLibrary $s) } catch {}
     $lib  = @(Get-BwSpotlightAll).Count
     $b    = @(Get-BwBingAll).Count
-    $q    = @($s.queue | Where-Object { $_ }).Count
+    # 队列数字走统一口径(见 Get-BwSwapLeft): 以前只数没看过的, 四个库全看过时心跳一直报 0。
+    $q = (Get-BwSwapLeft $s $c).Left
     $hist = @(Get-BwHist $s).Count
     $last = Get-BwTime $s.last_swap
     $next = '--:--'
@@ -9368,6 +9892,10 @@ function Invoke-BwOnTimeSwap {
     # Get-BwRotPool 已改为按模式返回各自的库, 这里直接用它, 单一真源。
     $mode = Get-BwMode
     $tag  = switch ($mode) { 'focus' {'聚焦库'} 'bing' {'必应库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+    # 2026-11-29 用户「看过的图片不会清理吗? 不会补图片吗?」：
+    # 到点先整理当前模式库 —— 看过的移进本库「已看过」(可还原), 没看过的不足阈值就后台补新图。
+    # 整理只动池子, 不占换图节拍; 出错也只记 WARN, 不影响这次换图。
+    try { [void](Invoke-BwPoolMaintain $s $mode $tag -NoRefill) } catch { Log ('图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
     $pools = @()
     $pools += [PSCustomObject]@{ Tag = $tag; Files = @(Get-BwRotPool) }
     $gs = Get-BwScreenSize
@@ -9450,28 +9978,58 @@ function Invoke-BwOnTimeSwap {
     # 抓到新图就用；确实抓不到才走下面的借图兜底。必应模式仍按每日一换，不参与。
     $ownTag = ''
     $ownGot = 0
-    try {
-      $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
-      if ($ownTag) {
-        $lt0 = $null
-        try {
-          if ($mode -eq 'focus') { $lt0 = Get-BwTime ([string](Get-BwFetchStats).last_try) }
-          else {
-            $rec0 = Get-BwSrcRec (Get-BwSrcRecs) $mode
-            if ($rec0) { $lt0 = Get-BwTime ([string]$rec0.last_try) }
+    # 2026-11-29: 这一段「先抓本源」整段限时 100 秒(硬截止, 网络请求自己按剩余时间收手),
+    # 并且开始/结束各写一行日志 —— 以前这段时间一句日志都没有, 用户问「日志有记录吗」时
+    # 看到的就是几分钟空白, 等于没记。
+    $swapT0 = Get-Date
+    # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」：守护发现这一步超时/失败后，
+    # 会带 BW_LOCAL_ONLY=1 再跑一次 —— 这次不联网，直接从本地库借/轮回，保证图一定换。
+    if ($env:BW_LOCAL_ONLY -eq '1') {
+      Log ('准时换图: 本地兜底模式(不联网), 直接从本地库挑(模式 ' + $mode + ' 不变)')
+    } else {
+      $global:BWHardDeadline = $swapT0.AddSeconds(150)
+      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 150 秒) -> 抓不到就借库 / 轮回复用')
+      try {
+        $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+        if ($ownTag) {
+          $lt0 = $null
+          try {
+            if ($mode -eq 'focus') { $lt0 = Get-BwTime ([string](Get-BwFetchStats).last_try) }
+            else {
+              $rec0 = Get-BwSrcRec (Get-BwSrcRecs) $mode
+              if ($rec0) { $lt0 = Get-BwTime ([string]$rec0.last_try) }
+            }
+          } catch {}
+          if ($lt0 -and (((Get-Date) - $lt0).TotalMinutes -lt 1)) {
+            Log ('准时换图: 本模式(' + $ownTag + ') 1 分钟内刚抓过(连点防抖), 这次不重复请求')
+          } else {
+            $got = @()
+            # 2026-11-29 用户「所有模式都必须显示队列数字，不能显示都是空」: 原来一次只抓 1 张,
+            # 抓回来当场换掉 -> 队列永远是 0。现在一次抓 2 张(150 秒预算够两张, 单张实测约 68 秒),
+            # 换掉一张后队列还能剩 1 张, 下一轮再抓 2 张, 队列数字逐轮累积, 面板不再显示空。
+            $fetchN = 2
+            if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 10) }
+            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 5 -MaxSeconds 140) }
+            $ownGot = @($got).Count
+            Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
+            # 2026-11-29 用户「没图片就去找图片」: 本模式这一轮一张没抓到(随拍源常出无题名废片,
+            # 全被命名闸门拒收) 时, 立刻改抓聚焦源补 2 张 —— 聚焦有中文标题、成功率高,
+            # 补进聚焦库后到点换图可直接借, 队列才有真实数字。必应模式不参与(每日一换)。
+            if (($ownGot -eq 0) -and ($mode -ne 'focus')) {
+              try {
+                $fb = @(Invoke-SpotlightFetch -count 2 -Quiet -ForceDue -MaxTries 10)
+                Log ('准时换图: 本模式(' + $ownTag + ') 一张没抓到, 改抓聚焦源补货 -> 新增 ' + @($fb).Count + ' 张(换图可借)')
+              } catch { Log ('准时换图: 改用聚焦源补货失败(不影响换图): ' + $_.Exception.Message) 'WARN' }
+            }
           }
-        } catch {}
-        if ($lt0 -and (((Get-Date) - $lt0).TotalMinutes -lt 10)) {
-          Log ('准时换图: 本模式(' + $ownTag + ') 10 分钟内刚抓过, 这次不重复请求')
-        } else {
-          $got = @()
-          if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count 1 -Quiet -ForceDue -MaxTries 8) }
-          else { $got = @(Invoke-BwSrcFetch -key $mode -count 1 -Quiet -Force) }
-          $ownGot = @($got).Count
-          Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
         }
-      }
-    } catch { Log ('准时换图: 本模式抓取异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+      } catch { Log ('准时换图: 本模式抓取异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+      $global:BWHardDeadline = $null
+      $swapEl = [int]((Get-Date) - $swapT0).TotalSeconds
+      $swapTail = ''
+      if ($swapEl -ge 95) { $swapTail = '（已到硬截止，直接走借库 / 轮回复用）' }
+      Log ('准时换图: 抓源阶段结束，用时 ' + $swapEl + ' 秒，本源新增 ' + $ownGot + ' 张' + $swapTail)
+    }
     if ($ownTag) {
       $ownFiles = @(Get-BwRotPool)
       $usedNow = Get-BwUsedKeys $s
@@ -9533,7 +10091,7 @@ function Invoke-BwOnTimeSwap {
           if ((-not $p) -or ($p -ieq $cur) -or (-not (Test-Path -LiteralPath $p))) { continue }
           if (-not (Test-BwImageOk $p)) { continue }
           $gd = $null
-          try { $gd = Get-BwImageSize $p } catch {}
+          try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
           if (-not $gd -or ([int]$gd.H -le 0)) { continue }
           if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
           if (Set-BwWall $p) {
@@ -9550,6 +10108,65 @@ function Invoke-BwOnTimeSwap {
         } catch {}
       }
     }
+    # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」：四个库**全部看过**、又没抓到新图时，
+    # 老代码只把 last_swap 刷新一下就说"保持当前壁纸不动" —— 用户看到的界面就是到点一动不动。
+    # 池子攒到 133 张、看过名单 400 条以后天天触发这个分支，实际几小时都不换。
+    # 兜底：从所有库里挑一张**最久没在历史里出现过**的（历史里干脆没记录的排最前），
+    # 照旧过一遍坏图 / 比例闸，换上去 —— 等于"看完一轮就从最早的重新轮"，而不是卡死。
+    try {
+      $c2 = Get-BwConfig
+      $dirs2 = @([string]$c2.spotlight_save_dir, [string]$c2.bing_save_dir, (Get-BwSrcDir $c2 'commons'), (Get-BwSrcDir $c2 'picsum'))
+      $allF = @()
+      foreach ($dd in $dirs2) {
+        if (-not $dd) { continue }
+        try { $allF += @(Get-ChildItem -LiteralPath $dd -Filter *.jpg -File -ErrorAction SilentlyContinue) } catch { Log ('扫图库目录失败(跳过): ' + $dd + ' ' + $_.Exception.Message) 'WARN' }
+      }
+      $hd = @(Get-BwHist $s)
+      $pos = @{}
+      for ($hi = 0; $hi -lt $hd.Count; $hi++) { if ($hd[$hi]) { $pos[[string]$hd[$hi]] = $hi } }
+      # 2026-11-29 实测事故: 13:07 刚换上"阿尔卑斯山发夹弯", 13:20 轮回复用又挑了同一张 ——
+      # 因为按**历史名单位置**排序, 而 Add-BwHist 只在首次出现时追加、之后不再挪位置,
+      # 老图位置永远靠前, 「最久没换过」就变成了「最早被记录的那张」。
+      # 改成按**上次换上时间**($s.hist_at) 排序: 从没换过的排最前, 其余按时间由远到近。
+      $hat = $null
+      try { $hat = Get-BwHistAt $s } catch { $hat = $null }
+      # 排序键先算成一张表(文件名 -> 上次换上的时刻), 再按它排。
+      # 不用内嵌 try/catch 的 Sort-Object 表达式: PowerShell 解析器认不了脚本块里的 try。
+      $keyTime = @{}
+      foreach ($f in $allF) {
+        $t = [datetime]::MinValue
+        $nm = Get-BwNameKey $f.Name
+        if ($hat -and $nm -and $hat.ContainsKey([string]$nm)) {
+          try { $t = [datetime]::ParseExact([string]$hat[[string]$nm], 'yyyy-MM-dd HH:mm:ss', $null) } catch { $t = [datetime]::MinValue }
+        } elseif ($pos.ContainsKey($f.Name)) {
+          $t = [datetime]::MinValue.AddSeconds($pos[$f.Name])
+        }
+        $keyTime[[string]$f.FullName] = $t
+      }
+      $ord = @($allF | Where-Object { $_.FullName -ine $cur } | Sort-Object -Property @{ Expression = { $keyTime[[string]$_.FullName] } })
+      foreach ($f in $ord) {
+        try {
+          $p = [string]$f.FullName
+          if ((-not $p) -or (-not (Test-Path -LiteralPath $p))) { continue }
+          if (-not (Test-BwImageOk $p)) { continue }
+          $gd = $null
+          try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
+          if (-not $gd -or ([int]$gd.H -le 0)) { continue }
+          if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          if (Set-BwWall $p) {
+            $s.last_wall = $p
+            $s.shown = [int]$s.shown + 1
+            $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            Add-BwHist $s $f.Name
+            Add-BwSrcRot $p
+            if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
+            Save-BwStateKeepFav $s
+            Log ('准时换图(四个库都看完了 -> 轮回复用最久没换过的一张, 模式 ' + $mode + ' 不变) -> ' + $f.Name)
+            return $true
+          }
+        } catch {}
+      }
+    } catch { Log ('准时换图: 轮回复用异常: ' + $_.Exception.Message) 'WARN' }
     # 所有库都没有没看过的图了 —— 才退回"保持不动"
     # 2026-11-22 图荒根治: 兜底补货必须 -ForceDue 穿透低频闸门 ——
     # 否则连续 3 轮"新增0"进 pool_end 后, 后台补货被 next_try(次日08:00) 拦住,
@@ -13929,6 +14546,37 @@ function Start-BwPanelServer {
           $html = $html.Replace('{{BWUI_ACCENT}}', $uiA)
           Send-BwPanelResponse $stream 200 'text/html; charset=utf-8' $utf8.GetBytes($html)
         }
+        elseif ($path -eq '/api/diag') {
+          # 2026-11-29 用户「加诊断接口」：只读、免令牌、只绑本机 —— 智能体一次取现场，
+          # 不用进数据目录翻文件。返回：错误摘要 + 最近 40 条结构化日志 + pid/版本。
+          # 不写面板日志（用户 2026-11-29：「那个面板日志可有可无」），只读不产生副作用。
+          $dg = [ordered]@{ ok = $true; app = '桌面壁纸'; pid = $PID; ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }
+          try { $dg.version = ([string](Get-Content -LiteralPath (Join-Path $global:BWRoot '.launcher-version') -ErrorAction Stop)).Trim() }
+          catch { $dg.version = 'unknown' }
+          # 数组单独顶层序列化再拼：WinPS 5.1 把嵌在对象里的数组写成 {"value":..,"Count":..}，智能体读不了。
+          $ej = '[]'
+          try {
+            $ef = Join-Path $global:BWRoot '错误摘要.json'
+            if (Test-Path -LiteralPath $ef) {
+              $eo = Get-Content -LiteralPath $ef -Raw -ErrorAction Stop | ConvertFrom-Json
+              if ($null -ne $eo) { $ej = ConvertTo-Json -InputObject @($eo) -Depth 4 -Compress }
+            }
+          } catch { $ej = '[]' }
+          $tj = '[]'
+          try {
+            $lf = Join-Path $global:BWRoot '运行日志.jsonl'
+            $tail = @()
+            if (Test-Path -LiteralPath $lf) {
+              foreach ($ln in @(Get-Content -LiteralPath $lf -Tail 40 -ErrorAction Stop)) {
+                try { $tail += ($ln | ConvertFrom-Json) } catch {}
+              }
+            }
+            if ($tail.Count -gt 0) { $tj = ConvertTo-Json -InputObject @($tail) -Depth 5 -Compress }
+          } catch { $tj = '[]' }
+          $dtxt = '{"ok":false}'
+          try { $dtxt = ($dg | ConvertTo-Json -Compress).TrimEnd('}') + ',"errors":' + $ej + ',"tail":' + $tj + '}' } catch {}
+          Send-BwPanelResponse $stream 200 'application/json; charset=utf-8' $utf8.GetBytes($dtxt) 'no-store'
+        }
         elseif (($path -eq '/api/state') -or ($path -eq '/api/do') -or ($path -eq '/api/wall') -or ($path -eq '/api/now')) {
           if ([string]$q['t'] -ne $token) {
             Send-BwPanelResponse $stream 403 'text/plain; charset=utf-8' $utf8.GetBytes('令牌不对')
@@ -14047,8 +14695,12 @@ function Start-BwPanelServer {
         # 2026-10-25 收边: 浏览器中途取消请求(切标签页、关窗口)也会让写响应抛异常,
         # 那是客户端走的, 不是面板坏了 —— 只有这类"连接被对端掐掉"降级成调试行,
         # 其余异常照旧记 WARN, 不放过真故障。中英文两种 socket 报错都认。
+        # 2026-11-29 补充: WebView2/浏览器会先建一条空连接探活(或预连接后不发请求),
+        # 3 秒 ReceiveTimeout 一到, Read 抛"无法从传输连接中读取数据/连接方没有正确答复",
+        # 以前落进 else 记成 [WARN] 面板: 处理请求出错 —— 功能完全没坏, 用户却看到"一直出错"。
+        # 读/写两侧的 socket 层中断一律按"客户端走了"处理; 只有真正的业务异常才留 WARN。
         $msg = [string]$_.Exception.Message
-        if ($msg -match '无法将数据写入传输连接|中止了一个已建立的连接|远程主机强迫关闭|An established connection was aborted|software caused connection abort') {
+        if ($msg -match '无法将数据写入传输连接|无法从传输连接中读取数据|中止了一个已建立的连接|远程主机强迫关闭|连接方在一段时间后没有正确答复|An established connection was aborted|Unable to read data from the transport connection|connection attempt failed|forcibly closed|software caused connection abort|reset by peer') {
           if ($env:BWPANEL_DEBUG -eq '1') { Log ('面板调试: 客户端提前断开, 本次响应没发出去') }
         } else {
           Log ('面板: 处理请求出错: ' + $msg) 'WARN'
@@ -14249,26 +14901,11 @@ function Get-BwPanelState {
   try { if ($s.last_swap) { $lastSwap = [string]$s.last_swap } } catch {}
   try { $shown = [int]$s.shown } catch { $shown = 0 }
   try { $queueCount = @($s.queue | Where-Object { $_ }).Count } catch { $queueCount = 0 }
-  # 队列刚被清空(切模式/重洗)时, 直接数当前模式库里还有多少张没看过的,
-  # 免得面板切完模式显示"队列剩余 0"好几秒, 好像没图了。
-  if ($queueCount -eq 0) {
-    try {
-      $m = Get-BwMode
-      $libFiles = @()
-      if ($m -eq 'commons') { $libFiles = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
-      elseif ($m -eq 'picsum') { $libFiles = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
-      elseif ($m -eq 'bing') { $libFiles = @(Get-ChildItem -LiteralPath $c.bing_save_dir -Filter *.jpg -ErrorAction SilentlyContinue) }
-      else { $libFiles = @(Get-BwSpotlightAll) }
-      $seenSet = @{}
-      foreach ($h in @($s.history)) { if ($h) { $seenSet[[string]$h] = $true } }
-      $fresh = 0
-      foreach ($lf in $libFiles) {
-        $k = Get-BwNameKey $lf.Name
-        if ($k -and -not $seenSet.ContainsKey($k)) { $fresh++ }
-      }
-      if ($fresh -gt 0) { $queueCount = $fresh }
-    } catch {}
-  }
+  # 2026-11-29 用户「所有模式都必须显示队列数字，不能显示都是空，没有图片就去找图片」：
+  # 队列数字与心跳走同一个口径（Get-BwSwapLeft），真实可换数 = 库里除正在显示那张以外全部。
+  $swapLeft = $null
+  try { $swapLeft = Get-BwSwapLeft $s $c } catch { $swapLeft = $null }
+  if ($swapLeft) { $queueCount = [int]$swapLeft.Left } else { $queueCount = 0 }
 
   $favs = @()
   try { $favs = @($s.favorites | Where-Object { $_ }) } catch { $favs = @() }

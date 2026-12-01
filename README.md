@@ -20,7 +20,7 @@
 <img alt="Category" src="https://img.shields.io/badge/分类-应用软件-blue?style=flat-square">
 <img alt="Single File" src="https://img.shields.io/badge/形态-单文件exe-blue?style=flat-square">
 <img alt="Free" src="https://img.shields.io/badge/费用-免费无广告-brightgreen?style=flat-square">
-<img alt="No Tracking" src="https://img.shields.io/badge/用户数据-不采集不上传-green?style=flat-square">
+<img alt="Privacy" src="https://img.shields.io/badge/用户数据-只发脱敏错误记录可关闭-green?style=flat-square">
 
 <a href="https://github.com/kele551/ms-wallpaper-assistant/releases"><img alt="Download from GitHub" src="https://img.shields.io/badge/%F0%9F%93%A5_%E4%B8%8B%E8%BD%BD-GitHub%E4%B8%BB%E6%BA%90-c71d24?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
 <a href="https://github.com/kele551/ms-wallpaper-assistant"><img alt="GitHub repo" src="https://img.shields.io/badge/%F0%9F%90%99_%E6%BA%90%E7%A0%81-GitHub%E4%B8%BB%E4%BB%93-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
@@ -73,7 +73,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
   选「允许」即可，或把 `桌面壁纸.exe` 加进白名单；程序不装服务、不写开机启动注册表项、不要管理员权限
 - **后台换图时一个窗口都不闪**，你根本感觉不到它在跑
 - **几天没开机也不漏图** —— 错过的必应壁纸会自动补齐
-- **图片都存在你自己电脑上**，不上传任何东西
+- **图片都存在你自己电脑上**，除脱敏错误记录外不上传任何东西
 
 ---
 
@@ -152,7 +152,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 
 界面是一个**独立原生窗口**：Windows 自带的 WebView2 把本机控制台页面装进「桌面壁纸 · 控制面板」，
 无地址栏、无标签页，双击 exe 直接弹出，**不打开浏览器**。页面仍来自只绑 127.0.0.1 的本机服务
-（`http://127.0.0.1:端口/`），不联网、不上传任何东西；关掉窗口不影响换壁纸。
+（`http://127.0.0.1:端口/`）；关掉窗口不影响换壁纸。
 老习惯想用浏览器看，给 exe 加参数 `--browser` 运行即可。
 
 <details>
@@ -218,7 +218,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 
 **授权（重要）**：
 
-- 图只**下载到你自己电脑上**，不随发行版打包分发，也不上传到任何地方；
+- 图只**下载到你自己电脑上**，不随发行版打包分发，除脱敏错误记录外不上传到任何地方；
 - 接入**公版库**类图源时，程序**逐张校验公版标记**，非公域的一律不看；
 - 图片版权归**原提供方**，仅供个人桌面使用，请遵守各图源的使用条款；
 - 本项目与各图源厂商**均无隶属关系**，名称只用于描述图片来源。
@@ -291,7 +291,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 
 **Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).**
 
-本项目正在申请这项免费代码签名服务；**目前发布的 exe 尚未签名**，请以发行页上的 SHA256 自行核对（构建命令见 [CONTRIBUTING.md](docs/CONTRIBUTING.md) 第四节，任何人可复现）。提交者与审查者、签名批准者均为 [@kele551](https://github.com/kele551)（一人维护，已启用两步验证 MFA）。本程序只在取图时访问微软官方图源，**不收集、不上传任何用户数据**。
+本项目正在申请这项免费代码签名服务；**目前发布的 exe 尚未签名**，请以发行页上的 SHA256 自行核对（构建命令见 [CONTRIBUTING.md](docs/CONTRIBUTING.md) 第四节，任何人可复现）。提交者与审查者、签名批准者均为 [@kele551](https://github.com/kele551)（一人维护，已启用两步验证 MFA）。本程序只在取图时访问微软官方图源。除默认发送的脱敏错误记录（可关闭）外，**不收集、不上传任何用户数据**。
 
 > 隐私声明全文、卸载与填充方式还原清单、发布产物的来源与核验方式见 [CODE_SIGNING_POLICY.md](docs/CODE_SIGNING_POLICY.md)。
 
@@ -323,7 +323,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 - 所有壁纸图片的**版权归原提供方**（如必应每日一图、Windows 聚焦等）；本工具对相关名称**仅作描述性使用**，
   **与各厂商无隶属关系、也不代表其认可**。图片仅供个人桌面使用，请遵守各图源的使用条款。
 - 本工具**不用于任何商业用途**，不含广告、不收费，也没有付费功能。
-- **不采集、不上传任何用户数据**；不需要登录、不要任何账号，网络请求只用于取图。
+- 除默认发送的脱敏错误记录（可关闭）外**不采集、不上传任何用户数据**；不需要登录、不要任何账号。
 - 只用各图源**公开的接口**取图，每轮按固定间隔、**不并发压站**；站点若通过 robots.txt
   或接口说明表达不希望被访问，会按要求移除对应来源。
 - 权利人如认为本工具使用了不应使用的图片或来源，**请提 Issue 说明**，核实后会立即移除。

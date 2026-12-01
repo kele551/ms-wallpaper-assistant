@@ -120,7 +120,7 @@ def main():
     # 2026-10-16: _ed25519.py 也要进包 —— 它是 launcher.py --verify-update 的验签实现
     # (纯 Python、零第三方依赖)。不在 PAYLOAD_FILES 里(它不释放到数据目录), 但要跟 launcher.py
     # 一起拷进临时目录, PyInstaller 才会把它打进 exe, 否则 --verify-update 会报"验签模块缺失"。
-    missing = [f for f in PAYLOAD_FILES + ['launcher.py', '_ed25519.py', 'panel_gui.py']
+    missing = [f for f in PAYLOAD_FILES + ['launcher.py', '_ed25519.py', 'panel_gui.py', '错误上报.py']
                if not os.path.isfile(os.path.join(HERE, f))]
     if missing:
         print('缺文件, 没法打包: ' + ', '.join(missing))
@@ -157,6 +157,8 @@ def main():
         # 2026-11-09: 独立窗口模块也要进临时目录; launcher.py 里 import panel_gui,
         # PyInstaller 只有在这里找得到它才会把代码收进 exe。
         shutil.copy2(os.path.join(HERE, 'panel_gui.py'), os.path.join(work, 'panel_gui.py'))
+        # 2026-12-01: 错误上报模块（launcher.py 里 import 错误上报），同样要进临时目录 + hidden-import
+        shutil.copy2(os.path.join(HERE, '错误上报.py'), os.path.join(work, '错误上报.py'))
 
         vfile = os.path.join(work, 'file_version.txt')
         make_version_file(vfile, version)
@@ -171,6 +173,8 @@ def main():
             # 固定读 _MEIPASS/payload。旧版把脚本放 exe 根目录, 数据目录里又缺脚本时,
             # 双击 exe 服务起不来、界面完全没反应(用户报的「双击打不开」就是这么来的)。
             '--hidden-import', 'panel_gui',
+            # 2026-12-01: 错误上报（中文模块名），显式编进 PYZ，frozen 下 import 才成功
+            '--hidden-import', '错误上报',
             # pywebview / pythonnet / clr_loader 没有官方 PyInstaller hook, 必须显式收集
             # 模块、.NET 程序集与 WebView2 Loader, 否则单文件 exe 里缺 DLL。
             '--collect-all', 'webview',
