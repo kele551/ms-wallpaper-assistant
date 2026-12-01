@@ -62,3 +62,7 @@ builds/
 new_function.txt
 # 云端发版配置必须进仓库（上面那条 config.json 是运行时配置）
 !.release/config.json
+# 2026-12-01 错误上报接入：运行期产物与真实配置不入库
+运行日志.jsonl
+运行日志.txt
+错误上报.local.json
