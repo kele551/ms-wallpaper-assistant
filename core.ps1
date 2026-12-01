@@ -13065,6 +13065,11 @@ html[data-theme="light"][data-accent="green"]{--accent:#0f9d58;--accent-ink:#fff
 html[data-theme="light"][data-accent="violet"]{--accent:#6d28d9;--accent-ink:#fff}
 html[data-theme="light"][data-accent="amber"]{--accent:#a86f00;--accent-ink:#fff}
 html[data-accent]{--accent-soft:color-mix(in srgb,var(--accent) 14%,transparent);--accent-line:color-mix(in srgb,var(--accent) 45%,transparent)}
+/* ===== 苹果手感（§12.8）：按下即缩、松手弹簧、焦点环；版式与工业风署名一律不动 ===== */
+:root{--ease-spring:cubic-bezier(.32,1.55,.5,1)}
+.btn,.tile,.card,button,.seg button,.tab{transition:transform 150ms var(--ease-spring),background-color 150ms var(--ease),border-color 150ms var(--ease),color 150ms var(--ease),box-shadow 200ms var(--ease)}
+.btn:active,.tile:active,button:active,.seg button:active{transform:scale(.975)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>
 <button id="apFab" title="外观：主题与主色" aria-label="外观">◐</button>
 <div id="apPop" role="dialog" aria-label="外观设置">
