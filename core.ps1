@@ -14296,6 +14296,28 @@ function Test-BwPortFree([int]$p) {
     $l.Start(); $l.Stop(); return $true
   } catch { return $false }
 }
+function Get-BwReportStatus {
+  # 2026-12-01: 读 Python 启动器写进数据目录的 错误上报状态.json（只读）。
+  # 只给 /api/diag 与 /api/report/test 用；文件不在就回"未初始化"。
+  # 绝不回显 key / URL / 上报字段内容。
+  $o = [ordered]@{ 已开启 = $false; 状态 = '未初始化'; 时间 = ''; 队列 = 0; 预览 = $null }
+  try {
+    $f = Join-Path $global:BWRoot '错误上报状态.json'
+    if (Test-Path -LiteralPath $f) {
+      $j = Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+      if ($null -ne $j) {
+        if ($j.PSObject.Properties['已开启']) { $o.已开启 = [bool]$j.已开启 }
+        if ($j.PSObject.Properties['状态']) { $o.状态 = [string]$j.状态 }
+        if ($j.PSObject.Properties['时间']) { $o.时间 = [string]$j.时间 }
+        if ($j.PSObject.Properties['队列']) { $o.队列 = [int]$j.队列 }
+        if ($j.PSObject.Properties['预览']) { $o.预览 = $j.预览 }
+      }
+    }
+  } catch {}
+  return $o
+}
+
+
 function Start-BwPanelServer {
   param([int]$Port = 0, [int]$IdleMinutes = 30, [switch]$NoBrowser)
 
@@ -14551,6 +14573,28 @@ function Start-BwPanelServer {
           $html = $html.Replace('{{BWUI_ACCENT}}', $uiA)
           Send-BwPanelResponse $stream 200 'text/html; charset=utf-8' $utf8.GetBytes($html)
         }
+        elseif ($path -eq '/api/report/test') {
+          # 2026-12-01: 手动自证上报链路。面板不直连外网（否则 key 要在 PowerShell 里存第二份），
+          # 只写一个请求文件，由 Python 启动器 2 秒内接管发一条脱敏测试记录，再写回状态。
+          # 只回 ok / 已受理 / 已开启 / 状态，绝不回显 key、URL、字段内容。
+          $accepted = $false
+          $st0 = Get-BwReportStatus
+          try {
+            $rf = Join-Path $global:BWRoot '上报自测请求.json'
+            $rec = '{"ts":' + [DateTimeOffset]::Now.ToUnixTimeSeconds() + ',"pid":' + $PID + '}'
+            [IO.File]::WriteAllText($rf, $rec, (New-Object Text.UTF8Encoding($false)))
+            $accepted = $true
+          } catch {}
+          # Python 桥接 2 秒一轮：等一轮半再读，拿到的就是这次自测的结果。
+          # （不按"时间变了"提前返回：守护进程刚启动时也会写一条"未初始化+新时间"。）
+          $st2 = $st0
+          if ($accepted) {
+            Start-Sleep -Milliseconds 2600
+            $st2 = Get-BwReportStatus
+          }
+          $etxt = '{"ok":' + $(if ($accepted) { 'true' } else { 'false' }) + ',"已受理":' + $(if ($accepted) { 'true' } else { 'false' }) + ',"已开启":' + $(if ($st2.已开启) { 'true' } else { 'false' }) + ',"状态":"' + (([string]$st2.状态) -replace '\\','\\' -replace '"','\"') + '"}'
+          Send-BwPanelResponse $stream 200 'application/json; charset=utf-8' $utf8.GetBytes($etxt) 'no-store'
+        }
         elseif ($path -eq '/api/diag') {
           # 2026-11-29 用户「加诊断接口」：只读、免令牌、只绑本机 —— 智能体一次取现场，
           # 不用进数据目录翻文件。返回：错误摘要 + 最近 40 条结构化日志 + pid/版本。
@@ -14578,8 +14622,15 @@ function Start-BwPanelServer {
             }
             if ($tail.Count -gt 0) { $tj = ConvertTo-Json -InputObject @($tail) -Depth 5 -Compress }
           } catch { $tj = '[]' }
+          # 2026-12-01: 错误上报开关与上次结果（Python 启动器每 2 秒写 错误上报状态.json）。
+          $rj = '{"已开启":false,"状态":"未初始化","时间":"","队列":0,"预览":null}'
+          try {
+            $st1 = Get-BwReportStatus
+            $rj = ($st1 | ConvertTo-Json -Depth 6 -Compress)
+            if ([string]::IsNullOrWhiteSpace($rj)) { throw 'empty' }
+          } catch {}
           $dtxt = '{"ok":false}'
-          try { $dtxt = ($dg | ConvertTo-Json -Compress).TrimEnd('}') + ',"errors":' + $ej + ',"tail":' + $tj + '}' } catch {}
+          try { $dtxt = ($dg | ConvertTo-Json -Compress).TrimEnd('}') + ',"errors":' + $ej + ',"tail":' + $tj + ',"错误上报":' + $rj + '}' } catch {}
           Send-BwPanelResponse $stream 200 'application/json; charset=utf-8' $utf8.GetBytes($dtxt) 'no-store'
         }
         elseif (($path -eq '/api/state') -or ($path -eq '/api/do') -or ($path -eq '/api/wall') -or ($path -eq '/api/now')) {

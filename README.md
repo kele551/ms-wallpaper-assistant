@@ -88,7 +88,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 
 ## 下载
 
-### 👉 [点这里下载 v2.5.4（GitHub 发行页，约 12.5 MB 的 exe）](https://github.com/kele551/ms-wallpaper-assistant/releases)
+### 👉 [点这里下载 v2.5.5（GitHub 发行页，约 12.5 MB 的 exe）](https://github.com/kele551/ms-wallpaper-assistant/releases)
 
 > 下载与升级源一律走 [GitHub 发行版](https://github.com/kele551/ms-wallpaper-assistant/releases)：
 > 附件是 ASCII 名 `MSWallpaperAssistant-v<版本>.exe`，双击即用，不用解压；想要 zip（exe + `使用说明.txt`）也在同一发行页。
@@ -299,7 +299,7 @@ Windows 桌面壁纸自动轮换工具。图来自两个公开图源（只下到
 
 ## 版本迭代
 
-**当前最新：v2.5.4**（2026-11-25；裁切容差按屏幕比例分档放宽，老比例屏也能换到图；面板字体/滚动条/动效按视觉规范微调；发布与升级源收口到只走 GitHub。内容见 [CHANGELOG](docs/CHANGELOG.md)）。最近三代改了什么：
+**当前最新：v2.5.5**（2026-11-25；裁切容差按屏幕比例分档放宽，老比例屏也能换到图；面板字体/滚动条/动效按视觉规范微调；发布与升级源收口到只走 GitHub。内容见 [CHANGELOG](docs/CHANGELOG.md)）。最近三代改了什么：
 
 - **v2.4.5**：控制面板改成独立原生窗口（系统 WebView2 承载原来的页面），双击 exe 不再打开浏览器；
   组件不可用时自动回退浏览器并记日志，也可用 `--browser` 手动切回。页面功能一项没减。

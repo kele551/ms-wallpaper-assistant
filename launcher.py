@@ -60,7 +60,16 @@ except Exception:                               # noqa: BLE001
             return False
         @staticmethod
         def status():
-            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0}
+            return {'ok': None, 'msg': 'report module unavailable', 'ts': 0, '队列': 0}
+        @staticmethod
+        def preview():
+            return {}
+        @staticmethod
+        def install(*a, **k):
+            return False
+        @staticmethod
+        def breadcrumb(*a, **k):
+            return None
     _report = _ReportStub()
 
 
@@ -69,14 +78,81 @@ def _maybe_report(event, exc=None, d=None):
     try:
         import threading as _th
         base = str(d) if d else ''
-        _th.Thread(target=_report.report, args=(event, exc),
-                   kwargs={'base': base, 'cache_dir': base,
-                           'version': VERSION, 'build_id': VERSION},
-                   daemon=True).start()
+        def _work():
+            try:
+                _report.report(event, exc, base=base, cache_dir=base,
+                               version=VERSION, build_id=VERSION)
+            finally:
+                _write_report_status(base)
+        _th.Thread(target=_work, daemon=True).start()
     except Exception:
         pass
 
-VERSION = '2.5.4'
+_REPORT_STATUS_NAME = '错误上报状态.json'
+_REPORT_TEST_REQ = '上报自测请求.json'
+
+
+def _write_report_status(d):
+    """把上报开关与上次结果写进数据目录，供 core.ps1 的 /api/diag 只读展示。
+    只写开关/结果/时间，绝不写 key、URL、上报字段内容。"""
+    try:
+        st = _report.status()
+        msg = str(st.get('msg') or '')
+        ok = st.get('ok')
+        p = os.path.join(d, _REPORT_STATUS_NAME)
+        # 守护进程与面板进程各有一个桥：本进程还没上报过时，别把对方刚写好的
+        # 真实结果（HTTP 201 / 失败原因）盖成"未初始化"，否则 /api/diag 会来回跳。
+        if ok is None and msg == '未初始化':
+            try:
+                with open(p, encoding='utf-8') as f0:
+                    cur = json.load(f0)
+                if cur.get('ok') is not None or str(cur.get('状态') or '') not in ('', '未初始化'):
+                    return
+            except Exception:
+                pass
+        ts = int(st.get('ts') or 0)
+        rec = {'已开启': bool(_report.enabled(base=d, cache_dir=d)),
+               '状态': msg,
+               'ok': ok,
+               '队列': int(st.get('队列') or 0),
+               '预览': _report.preview() if ok is not None else {},
+               'ts': ts,
+               '时间': (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts)) if ts else '')}
+        tmp = '%s.%d.tmp' % (p, os.getpid())
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _start_report_bridge(d, interval=2.0):
+    """每 2 秒：①刷新上报状态文件 ②处理面板 /api/report/test 写来的请求文件。
+    面板服务是 PowerShell，让它直连外网等于把 key 复制第二份；统一由这里发。
+    单线程、异常全吞，绝不影响换图主流程。"""
+    def _loop():
+        while True:
+            try:
+                req = os.path.join(d, _REPORT_TEST_REQ)
+                if os.path.isfile(req):
+                    try:
+                        os.remove(req)
+                    except Exception:
+                        pass
+                    _report.report('上报链路测试', base=d, cache_dir=d,
+                                   version=VERSION, build_id=VERSION)
+                _write_report_status(d)
+            except Exception:
+                pass
+            time.sleep(interval)
+    try:
+        import threading as _t
+        _t.Thread(target=_loop, name='report-bridge', daemon=True).start()
+    except Exception:
+        pass
+
+
+VERSION = '2.5.5'
 # 【2026-10-16 升级通道加固】内置的 Ed25519 **公钥**（离线生成，公开无妨、本来就要随程序分发）。
 # 升级源 version.json 必须带一份同目录的 `version.json.sig`（128 个十六进制字符 = 64 字节签名），
 # 用这把公钥验过才认；验不过 / 没签名 / 签名格式不对，一律**拒绝**（fail-closed，见 mode_verify_update）。
@@ -1166,7 +1242,9 @@ def mode_daemon(d):
                         QUICK_TIMEOUT_S))
             t_swap_start = time.time()
             try:
+                _report.breadcrumb('swap:start')
                 ok = (quick_swap(d) == 0)
+                _report.breadcrumb('swap:ok' if ok else 'swap:fail', ok)
             except Exception as exq:
                 # 超时 / 起不来都必须当场落一条日志，不许静默 —— 用户要的正是
                 # 「换图停了，日志必须如实说出为什么」。
@@ -1319,7 +1397,13 @@ def main():
         return mode_verify_update(argv)
     args = set(a.lower().lstrip('-').lstrip('/') for a in argv)
     d, _ = sync_payload(data_dir())
+    try:
+        _report.install(d, d, version=VERSION, build_id=VERSION, provider='wallpaper',
+                        role=('daemon' if args & {'daemon', 'd'} else 'gui'))
+    except Exception:                              # noqa: BLE001
+        pass
     if args & {'daemon', 'd'}:
+        _start_report_bridge(d)
         return mode_daemon(d)
     if args & {'stop', 'x'}:
         return mode_stop(d)
@@ -1328,6 +1412,7 @@ def main():
     if args & {'browser', 'b'} or os.environ.get('BWPANEL_BROWSER') == '1':
         return mode_menu(d)
     # 2026-11-09: 双击默认开独立 GUI 窗口，不再拉起浏览器；失败由 panel_gui 自己回退。
+    _start_report_bridge(d)
     return panel_gui.run(d, mode_menu, _note, clean_env, PS_EXE, CREATE_NO_WINDOW)
 
 
