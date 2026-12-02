@@ -9870,6 +9870,64 @@ function Write-BwHeartbeat {
 # 聚焦的"不重复"靠 queue: 库里所有图洗一次牌按顺序发, 发完自动再下载 6 张重洗一轮。
 # 必应只在"每天第一次"出现, 所以手动换的壁纸不会被必应抢回去。
 # ---------------------------------------------------------------- 准时换图
+# 2026-12-02 用户「该切换的时候，它不切换」「切换模式逻辑混乱」：
+#   ① 到点必须先换（本地库零等待），联网抓新图挪到后台，不再挡在换图前面；
+#   ② 借图只在**本模式**库里轮回，绝不跨库（选万象却冒出聚焦图就是这么来的）。
+function Get-BwModePoolFiles([psobject]$c, [string]$mode) {
+  $out = @()
+  try {
+    switch ($mode) {
+      'bing'    { $out = @(Get-ChildItem -LiteralPath ([string]$c.bing_save_dir) -Filter *.jpg -File -ErrorAction SilentlyContinue) }
+      'focus'   { $out = @(Get-ChildItem -LiteralPath ([string]$c.spotlight_save_dir) -Filter *.jpg -File -ErrorAction SilentlyContinue) }
+      'commons' { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
+      'picsum'  { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+    }
+  } catch {}
+  return $out
+}
+
+function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [string]$cur, [string]$tag) {
+  # 本模式库全看过了：按「上次换上时间」从最早的一张轮回，仍然只在本模式库里挑。
+  $allF = @(Get-BwModePoolFiles $c $mode)
+  if ($allF.Count -eq 0) { return $false }
+  $hat = $null
+  try { $hat = Get-BwHistAt $s } catch { $hat = $null }
+  $keyTime = @{}
+  foreach ($f in $allF) {
+    $t = [datetime]::MinValue
+    $nm = Get-BwNameKey $f.Name
+    if ($hat -and $nm -and $hat.ContainsKey([string]$nm)) {
+      try { $t = [datetime]::ParseExact([string]$hat[[string]$nm], 'yyyy-MM-dd HH:mm:ss', $null) } catch {}
+    }
+    $keyTime[[string]$f.FullName] = $t
+  }
+  $ord = @($allF | Where-Object { $_.FullName -ine $cur } | Sort-Object -Property @{ Expression = { $keyTime[[string]$_.FullName] } })
+  foreach ($f in $ord) {
+    try {
+      $p = [string]$f.FullName
+      if ((-not $p) -or (-not (Test-Path -LiteralPath $p))) { continue }
+      if (-not (Test-BwImageOk $p)) { continue }
+      $gd = $null
+      try { $gd = Get-BwImageSize $p } catch {}
+      if ($gd -and ([int]$gd.H -gt 0)) {
+        if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+      }
+      if (Set-BwWall $p) {
+        $s.last_wall = $p
+        $s.shown = [int]$s.shown + 1
+        $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Add-BwHist $s $f.Name
+        Add-BwSrcRot $p
+        if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
+        Save-BwStateKeepFav $s
+        Log ('准时换图(' + $tag + '都看过了 -> 立即轮回最早没换的一张, 模式 ' + $mode + ' 不变) -> ' + $f.Name)
+        return $true
+      }
+    } catch {}
+  }
+  return $false
+}
+
 function Invoke-BwOnTimeSwap {
   # 2026-11-09 用户「倒计时一定要准确，到时间必须切换壁纸，不能有等待时间」。
   # 旧的 -Cycle 会先升级检查 / 补漏 / 联网抓图，网络卡住时十几分钟换不了图，
@@ -9971,6 +10029,17 @@ function Invoke-BwOnTimeSwap {
         return $true
       }
     }
+    # 2026-12-02 用户「该切换的时候，它不切换」：本模式库还有图（哪怕都看过了）时，
+    # **当场先换**，联网抓新图交给后台补货，绝不再让桌面等一两分钟。
+    if (($env:BW_LOCAL_ONLY -ne '1') -and ($mode -ne 'bing')) {
+      $modeFiles = @(Get-BwModePoolFiles $c $mode)
+      if ($modeFiles.Count -gt 0) {
+        if (Invoke-BwRecycleSwap $s $c $mode $sar $cur $tag) {
+          try { Start-BwBackfill 4 -Mode $mode -ForceDue } catch {}
+          return $true
+        }
+      }
+    }
     # 2026-11-29 用户要求「四个模式虽然互通，但切到独立模式后先执行本模式的操作，
     # 实在没有图片可抓才切换图源，而不是立马执行切换」。
     # 原来到点换图时本地没有未看过的图就直接借别的库，桌面冒出万象/随拍的图，
@@ -10070,12 +10139,8 @@ function Invoke-BwOnTimeSwap {
       Log '必应模式: 今日必应图已在桌面, 保持不动（必应模式不参与自动换源）'
       return $true
     }
-    $fbSrcs = @()
-    try { if (Get-BwSrcEnabled $c 'commons') { $fbSrcs += 'commons' } } catch {}
-    try { if (Get-BwSrcEnabled $c 'picsum')  { $fbSrcs += 'picsum' }  } catch {}
-    $fbSrcs += 'bing'
-    $fbSrcs += 'focus'
-    $fbSrcs = @($fbSrcs | Where-Object { $_ -ne $mode })
+    # 2026-12-02 用户「逻辑混乱」：借图只许在本模式库里借，不再跨库串。
+    $fbSrcs = @($mode)
     foreach ($fk in $fbSrcs) {
       $fbName = switch ($fk) { 'focus' {'聚焦'} 'bing' {'必应'} 'commons' {'万象'} 'picsum' {'随拍'} default {[string]$fk} }
       $fbFiles = @()
@@ -10115,7 +10180,14 @@ function Invoke-BwOnTimeSwap {
     # 照旧过一遍坏图 / 比例闸，换上去 —— 等于"看完一轮就从最早的重新轮"，而不是卡死。
     try {
       $c2 = Get-BwConfig
-      $dirs2 = @([string]$c2.spotlight_save_dir, [string]$c2.bing_save_dir, (Get-BwSrcDir $c2 'commons'), (Get-BwSrcDir $c2 'picsum'))
+      # 2026-12-02：轮回也只在本模式库内，不再把四个库混在一起挑。
+      $dirs2 = switch ($mode) {
+        'focus'   { @([string]$c2.spotlight_save_dir) }
+        'bing'    { @([string]$c2.bing_save_dir) }
+        'commons' { @((Get-BwSrcDir $c2 'commons')) }
+        'picsum'  { @((Get-BwSrcDir $c2 'picsum')) }
+        default   { @() }
+      }
       $allF = @()
       foreach ($dd in $dirs2) {
         if (-not $dd) { continue }
@@ -15675,59 +15747,26 @@ function Invoke-BwPanelAction($req) {
     $nm = [string]$req.name
     $p = Get-BwPanelResolve $nm $reqSrc
     if (-not $p) { throw '这张图找不到了（可能已被自动清理）' }
-    # 2026-11-05 用户「图库里的图片，不管任何模式都能当壁纸，应该划分开」:
-    # 从图库点哪张图, 轮换模式就自动归到那张图所属的库 —— 桌面上的图和当前模式
-    # 永远一致, 之后按间隔轮换也只在这个库里循环。服务端统一处理,
-    # 图库 / 最近换过 / 收藏 三个入口都走这一条, 前端和老标签页绕不过去。
+    # 2026-12-02 用户「切换模式逻辑混乱」：图库点图**只换壁纸，不改模式**。
+    # 以前点一张聚焦图就把模式偷偷改到 focus，用户只是想要这张图，模式却变了。
     $switched = ''
     try {
       $idx2 = Get-BwPanelIndex
       $smap2 = $idx2['Src']
       $src2 = ''
       if ($smap2) { $src2 = [string]$smap2[[string]$p.ToLower()] }
-      $want2 = ''
-      switch ($src2) {
-        'bing'      { $want2 = 'bing' }
-        'spotlight' { $want2 = 'focus' }
-        'commons'   { $want2 = 'commons' }
-        'picsum'    { $want2 = 'picsum' }
-      }
-      if ($want2) {
-        $c2 = Get-BwConfig
-        if ($want2 -ne (Get-BwMode)) {
-          $c2 | Add-Member -NotePropertyName wallpaper_mode -NotePropertyValue $want2 -Force
-          $c2 | Add-Member -NotePropertyName bing_only -NotePropertyValue ([bool]($want2 -eq 'bing')) -Force
-          # 必应模式固定 24 小时、离开时还原 —— 与面板上点模式切换同一口径
-          if ($want2 -eq 'bing') {
-            $prevCycle = 30
-            try { if ($c2.PSObject.Properties['cycle_minutes']) { $prevCycle = [int]$c2.cycle_minutes } } catch {}
-            if (($prevCycle -ne 1440) -and -not $c2.PSObject.Properties['cycle_before_bing']) {
-              $c2 | Add-Member -NotePropertyName cycle_before_bing -NotePropertyValue $prevCycle -Force
-            }
-            $c2 | Add-Member -NotePropertyName cycle_minutes -NotePropertyValue 1440 -Force
-          } elseif (([int]$c2.cycle_minutes -eq 1440) -and $c2.PSObject.Properties['cycle_before_bing']) {
-            $restoreCycle = 30
-            try { $rc = [int]$c2.cycle_before_bing; if ($rc -ge 5 -and $rc -le 1440) { $restoreCycle = $rc } } catch {}
-            $c2 | Add-Member -NotePropertyName cycle_minutes -NotePropertyValue $restoreCycle -Force
-          }
-          $switched = $want2
+      $c2 = Get-BwConfig
+      # 2026-11-16 用户「聚焦的图片，面板还是显示自动切换，还是问题一堆」：
+      # 图库点图设壁纸是**手动意愿**，一律清掉"程序自动换源"标记（模式本身不动）。
+      try {
+        if ($c2.PSObject.Properties['auto_switch'] -and $c2.auto_switch) {
+          $c2 | Add-Member -NotePropertyName auto_switch -NotePropertyValue $null -Force
+          Log ('面板: 你手动用了 ' + $src2 + ' 的图, 已取消"自动换源明天回原模式", 按你的意愿走')
         }
-        # 2026-11-16 用户「聚焦的图片，面板还是显示自动切换，还是问题一堆」：
-        # 图库点图设壁纸同样是**手动意愿**，不管模式变没变，一律清掉"程序自动换源"标记。
-        # 之前只在模式变化时清，模式碰巧相同（用户手点聚焦图）就漏了 → 面板一直挂着
-        # "自动切换（明天回聚焦）"。清标记 + 前端再判 to==当前模式，双保险。
-        try {
-          if ($c2.PSObject.Properties['auto_switch'] -and $c2.auto_switch) {
-            $c2 | Add-Member -NotePropertyName auto_switch -NotePropertyValue $null -Force
-            Log ('面板: 你手动用了 ' + $src2 + ' 的图, 已取消"自动换源明天回原模式", 按你的意愿走')
-          }
-        } catch {}
-        Save-BwConfig $c2
-        if ($switched) {
-          Log ('面板: 图库选了 ' + $src2 + ' 的图, 轮换模式自动归到 ' + $want2)
-        }
-      }
-    } catch { Log ('面板: 自动归模式没成(不影响设壁纸): ' + $_.Exception.Message) 'WARN' }
+      } catch {}
+      Save-BwConfig $c2
+      Log ('面板: 图库选了 ' + $src2 + ' 的图设为壁纸, 轮换模式保持 ' + (Get-BwMode) + ' 不变')
+    } catch { Log ('面板: 处理图库选图时出错(不影响设壁纸): ' + $_.Exception.Message) 'WARN' }
     $ok = Set-BwWall $p
     $s = Get-BwState
     $s.last_wall = $p
