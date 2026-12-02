@@ -4,7 +4,7 @@
   "notes": "",
   "scripts": {
     "core.ps1": {
-      "sha256": "C33EE27725FEC35970C9500370A081B12406BE98CC8CA44DC05917CE71359B1B",
+      "sha256": "FCC0DBFB1367EF039CA44C28D683E4BA056C88554E51968EF19911838B5BB7AC",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {

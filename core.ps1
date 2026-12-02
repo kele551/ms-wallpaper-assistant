@@ -9987,8 +9987,8 @@ function Invoke-BwOnTimeSwap {
     if ($env:BW_LOCAL_ONLY -eq '1') {
       Log ('准时换图: 本地兜底模式(不联网), 直接从本地库挑(模式 ' + $mode + ' 不变)')
     } else {
-      $global:BWHardDeadline = $swapT0.AddSeconds(150)
-      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 150 秒) -> 抓不到就借库 / 轮回复用')
+      $global:BWHardDeadline = $swapT0.AddSeconds(110)
+      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 110 秒, 给换图收尾留足余量) -> 抓不到就借库 / 轮回复用')
       try {
         $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
         if ($ownTag) {
@@ -10009,7 +10009,7 @@ function Invoke-BwOnTimeSwap {
             # 换掉一张后队列还能剩 1 张, 下一轮再抓 2 张, 队列数字逐轮累积, 面板不再显示空。
             $fetchN = 2
             if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 10) }
-            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 5 -MaxSeconds 140) }
+            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 5 -MaxSeconds 100) }
             $ownGot = @($got).Count
             Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
             # 2026-11-29 用户「没图片就去找图片」: 本模式这一轮一张没抓到(随拍源常出无题名废片,
