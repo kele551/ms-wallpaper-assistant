@@ -9928,7 +9928,56 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
   return $false
 }
 
+# ── 快速换图（-Quick）单飞闸（2026-12-02）───────────────────────────────
+# 事故：界面点「立即换图」和守护到点撞在一起时，两路 core.ps1 -Quick 各跑各的，
+# 抢 state.json / config.json、各自联网抓图，谁也没在 175 秒内收尾，
+# 结果报「准时换图异常 TimeoutExpired」，桌面却没换。
+# 这里加三道闸：① 一次只许一轮换图（命名互斥体）；② 上一轮卡死超过 200 秒的旧
+# 进程当场结束；③ 本轮超过 150 秒就不再往下找图，宁可返回失败让守护走本地兜底。
+function Get-BwSwapMutexName { return 'Local\MSWallpaperAssistantSwap' }
+function Wait-BwSwapMutex([int]$ms = 2500) {
+  # 拿到返回 $true；拿不到（有别的一轮在换）返回 $false；互斥体本身出错时放行，绝不拦用户。
+  try {
+    $m = $null
+    try { $m = [System.Threading.Mutex]::OpenExisting((Get-BwSwapMutexName)) }
+    catch [System.Threading.WaitHandleCannotBeOpenedException] { $m = New-Object System.Threading.Mutex($false, (Get-BwSwapMutexName)) }
+    $got = $false
+    try { $got = $m.WaitOne($ms) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+    if ($got) { $script:BwSwapMutex = $m } else { try { $m.Dispose() } catch {} }
+    return $got
+  } catch { return $true }
+}
+function Release-BwSwapMutex {
+  if ($script:BwSwapMutex) {
+    try { $script:BwSwapMutex.ReleaseMutex() } catch {}
+    try { $script:BwSwapMutex.Dispose() } catch {}
+    $script:BwSwapMutex = $null
+  }
+}
+function Stop-BwStaleQuickSwap {
+  # 只认「同一个程序目录 + core.ps1 + -Quick + 已经跑了 200 秒以上」，别的 PowerShell 一律不碰。
+  # 200 秒 = 远超它自己的 110 秒抓源硬截止，还能活着就是卡住了（多半在等锁或网络挂死）。
+  try {
+    $now = Get-Date; $me = $PID; $killed = 0
+    $ps = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)
+    foreach ($p in $ps) {
+      if ([int]$p.ProcessId -eq $me) { continue }
+      $cl = [string]$p.CommandLine
+      if (-not $cl) { continue }
+      if (($cl -notlike '*-Quick*') -or ($cl -notlike '*core.ps1*')) { continue }
+      if ($cl -notlike ('*' + [string]$global:BWRoot + '*')) { continue }
+      $st = $null
+      try { $st = [Management.ManagementDateTimeConverter]::ToDateTime([string]$p.CreationDate) } catch {}
+      if (-not $st) { continue }
+      if (($now - $st).TotalSeconds -lt 200) { continue }
+      try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction Stop; $killed++ } catch {}
+    }
+    if ($killed -gt 0) { Log ('快速换图: 结束 ' + $killed + ' 个卡死超过 200 秒的旧换图进程(避免抢状态拖到超时)') 'WARN' }
+  } catch {}
+}
+
 function Invoke-BwOnTimeSwap {
+  if (-not $script:BwSwapT0) { $script:BwSwapT0 = Get-Date }
   # 2026-11-09 用户「倒计时一定要准确，到时间必须切换壁纸，不能有等待时间」。
   # 旧的 -Cycle 会先升级检查 / 补漏 / 联网抓图，网络卡住时十几分钟换不了图，
   # 倒计时却早已归零（实测 14:44 到点，15:00 壁纸仍是 14:34 那张）。
@@ -10126,6 +10175,15 @@ function Invoke-BwOnTimeSwap {
             return $true
           }
         } catch {}
+      }
+    }
+    # 2026-12-02 自保：整段已经跑了 150 秒就别再往下找（守护 175 秒硬超时，留 25 秒余量）。
+    # 返回失败，守护会立刻用 BW_LOCAL_ONLY=1 再跑一次纯本地换图（实测 6 秒），图一定换得掉。
+    if ($script:BwSwapT0) {
+      $elQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
+      if ($elQ -ge 150) {
+        Log ('快速换图: 已用 ' + $elQ + ' 秒，不再继续找图（避免拖到 175 秒超时），交给本地兜底') 'WARN'
+        return $false
       }
     }
     # 2026-11-18 口径保留：绝不切 wallpaper_mode、不写 auto_switch —— 面板显示与第二天都按你选的模式走。
@@ -16061,7 +16119,20 @@ function Invoke-BwPanelSetBase([string]$target) {
 }
 
 # 到点准时换图（守护进程调用）：纯本地、零网络、不删图，退出码 0 = 换成功。
-if ($Quick) { $okQuick = Invoke-BwOnTimeSwap; exit ([int](-not $okQuick)) }
+if ($Quick) {
+  # 2026-12-02：先结束卡死的上一轮，再抢「一次只许一轮换图」的闸（抢不到就快速返回，不排队）。
+  Stop-BwStaleQuickSwap
+  $script:BwSwapT0 = Get-Date
+  $rcQ = 1
+  if (Wait-BwSwapMutex 2500) {
+    try { if (Invoke-BwOnTimeSwap) { $rcQ = 0 } } catch { $rcQ = 1 } finally { Release-BwSwapMutex }
+  } else {
+    Log ('快速换图: 已有一轮在换（' + [string]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒内没抢到闸），这次不排队，直接交给调用方')
+    $rcQ = 0
+  }
+  exit $rcQ
+}
+
 
 if ($PanelJob) {
   $jm = ([string]$PanelJob).Trim().ToLower()
