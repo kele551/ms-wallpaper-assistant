@@ -9921,6 +9921,20 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
       $allF += @(Get-ChildItem -LiteralPath $seenDir -Filter *.jpg -File -ErrorAction SilentlyContinue)
     } catch { Log ('读本库「已看过」失败(跳过): ' + $seenDir + ' ' + $_.Exception.Message) 'WARN' }
   }
+  # 2026-12-03 用户「可以串」：本库的图轮完之后，从其它三个库借最久没换过的一张顶上，
+  # 别再在十来张里来回倒（聚焦 18 + 万象 37 + 随拍 34 + 必应 18 ≈ 100 张，30 分钟一轮能撑两天）。
+  # 本库的图仍然优先：算排序键时把本库的时间往前挪 30 分钟（只在时间相差不多时才起作用）。
+  $ownDirs = @()
+  switch ($mode) {
+    'focus'   { $ownDirs = @([string]$c.spotlight_save_dir) }
+    'bing'    { $ownDirs = @([string]$c.bing_save_dir) }
+    'commons' { $ownDirs = @((Get-BwSrcDir $c 'commons')) }
+    'picsum'  { $ownDirs = @((Get-BwSrcDir $c 'picsum')) }
+  }
+  foreach ($mo in @('focus', 'bing', 'commons', 'picsum')) {
+    if ($mo -eq $mode) { continue }
+    try { $allF += @(Get-BwModePoolFiles $c $mo) } catch { Log ('读其它库失败(跳过): ' + $mo + ' ' + $_.Exception.Message) 'WARN' }
+  }
   if ($allF.Count -eq 0) { return $false }
   $hat = $null
   try { $hat = Get-BwHistAt $s } catch { $hat = $null }
@@ -9930,6 +9944,12 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     $nm = Get-BwNameKey $f.Name
     if ($hat -and $nm -and $hat.ContainsKey([string]$nm)) {
       try { $t = [datetime]::ParseExact([string]$hat[[string]$nm], 'yyyy-MM-dd HH:mm:ss', $null) } catch {}
+    }
+    foreach ($od in $ownDirs) {
+      if ($od -and $f.FullName.StartsWith([string]$od, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($t -gt [datetime]::MinValue) { $t = $t.AddMinutes(-30) }
+        break
+      }
     }
     $keyTime[[string]$f.FullName] = $t
   }
@@ -9952,7 +9972,7 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
         Add-BwSrcRot $p
         if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
         Save-BwStateKeepFav $s
-        Log ('准时换图(' + $tag + '都看过了 -> 立即轮回最早没换的一张, 模式 ' + $mode + ' 不变) -> ' + $f.Name)
+        Log ('准时换图(' + $tag + '都看过了 -> 轮回借最久没换的一张(本库优先, 不够用才跨库), 模式 ' + $mode + ' 不变) -> ' + $f.Name)
         return $true
       }
     } catch {}
