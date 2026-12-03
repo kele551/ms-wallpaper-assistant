@@ -73,7 +73,7 @@ except Exception:                               # noqa: BLE001
     _report = _ReportStub()
 
 
-def _maybe_report(event, exc=None, d=None):
+def _maybe_report(event, exc=None, d=None, diag=None):
     """真实错误点统一入口：异步上报，永不阻塞、永不抛异常。"""
     try:
         import threading as _th
@@ -81,7 +81,7 @@ def _maybe_report(event, exc=None, d=None):
         def _work():
             try:
                 _report.report(event, exc, base=base, cache_dir=base,
-                               version=VERSION, build_id=VERSION)
+                               version=VERSION, build_id=VERSION, diag=diag)
             finally:
                 _write_report_status(base)
         _th.Thread(target=_work, daemon=True).start()
@@ -1249,7 +1249,15 @@ def mode_daemon(d):
                 # 超时 / 起不来都必须当场落一条日志，不许静默 —— 用户要的正是
                 # 「换图停了，日志必须如实说出为什么」。
                 ok = False
-                _maybe_report('准时换图异常', exc=exq, d=d)
+                # 收集诊断上下文：随每条错误上报传到服务端（diag字段白名单已在错误上报.py 中加入）
+                elapsed = time.time() - t_swap_start
+                diag = {
+                    'mode': 'quick_swap',
+                    'elapsed_s': int(elapsed),
+                    'timeout_s': QUICK_TIMEOUT_S,
+                    'fallback': 'none',   # 本地兜底在下一轮才重跑，这里如实写 none
+                }
+                _maybe_report('准时换图异常', exc=exq, d=d, diag=diag)
                 if isinstance(exq, subprocess.TimeoutExpired):
                     _note(d, '[ERR] 准时换图超时：core.ps1 -Quick 超过 %d 秒仍未返回，已中止，%d 秒后重试'
                              % (QUICK_TIMEOUT_S, RETRY_S))

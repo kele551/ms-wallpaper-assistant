@@ -46,7 +46,8 @@ _PROJECT = 'wallpaper'          # 各项目复制后只改这一行
 _FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
               'version', 'build_id', 'provider', 'day')
 _FIELDS_V2 = _FIELDS_V1 + ('fingerprint', 'kind', 'severity', 'session_id',
-                           'os', 'arch', 'breadcrumbs')
+                           'os', 'arch', 'breadcrumbs',
+                           'diag_mode', 'diag_elapsed_s', 'diag_timeout_s', 'diag_fallback')
 
 # 脱敏正则：命中即替换为占位，绝不外发原文
 _RE_URL = re.compile(r'https?://[^\s\'"<>]+', re.I)
@@ -448,8 +449,12 @@ def preview():
 
 
 def report(event, exc=None, base='', cache_dir='', version='', build_id='',
-           provider='', kind='error', severity='error'):
-    """上报一次错误。任何异常都吞掉，只更新本机状态，绝不影响调用方。"""
+           provider='', kind='error', severity='error', diag=None):
+    """上报一次错误。任何异常都吞掉，只更新本机状态，绝不影响调用方。
+
+    diag: 结构化诊断上下文，键如 diag_mode / diag_elapsed_s / diag_timeout_s /
+    diag_fallback，随 row 一起发到服务端，便于按诊断字段筛选/统计。
+    """
     global _last, _base, _cache_dir, _version, _build_id, _provider, _preview
     try:
         if base and not _base:
@@ -490,6 +495,7 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
                 _last = {'ok': None, 'msg': '限频跳过', 'ts': int(now)}
                 return False
             _sent[fp] = now
+        dg = diag or {}
         row = {
             'project': cfg['project'],
             'report_id': hashlib.sha256((uuid.uuid4().hex + str(time.time())).encode()).hexdigest(),
@@ -508,6 +514,10 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
                 platform.system(), platform.system().lower()[:12]),
             'arch': (platform.machine() or '').lower()[:16],
             'breadcrumbs': _breadcrumb_str(),
+            'diag_mode': _scrub(str(dg.get('mode', '')))[:40],
+            'diag_elapsed_s': int(dg.get('elapsed_s', 0)) if dg.get('elapsed_s') is not None else '',
+            'diag_timeout_s': int(dg.get('timeout_s', 0)) if dg.get('timeout_s') is not None else '',
+            'diag_fallback': str(dg.get('fallback', ''))[:24],
         }
         keep = _FIELDS_V1 if _schema_v2 is False else _FIELDS_V2
         row = {k: v for k, v in row.items() if k in keep}

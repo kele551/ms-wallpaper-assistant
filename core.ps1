@@ -7889,10 +7889,12 @@ function Get-BwPoolMinFresh {
   return $v
 }
 function Get-BwPoolKeepSeen {
-  $v = 12
-  try { $c = Get-BwConfig; if ($c.PSObject.Properties['pool_keep_seen']) { $v = [int]$c.pool_keep_seen } } catch { Log ('读配置 pool_keep_seen 失败, 用默认 12: ' + $_.Exception.Message) 'WARN' }
+  # 2026-12-03：原来留 12 张，池子被剃到 12~13 张，30 分钟一轮等于半天就轮回一遍，
+  # 用户体感"老是这几张、越修越糟"。改成留 24 张（上限 60），池子不会再被压干。
+  $v = 24
+  try { $c = Get-BwConfig; if ($c.PSObject.Properties['pool_keep_seen']) { $v = [int]$c.pool_keep_seen } } catch { Log ('读配置 pool_keep_seen 失败, 用默认 24: ' + $_.Exception.Message) 'WARN' }
   if ($v -lt 2) { $v = 2 }
-  if ($v -gt 40) { $v = 40 }
+  if ($v -gt 60) { $v = 60 }
   return $v
 }
 function Get-BwPoolSeenFolder([string]$dir) {
@@ -9903,6 +9905,22 @@ function Get-BwModePoolFiles([psobject]$c, [string]$mode) {
 function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [string]$cur, [string]$tag) {
   # 本模式库全看过了：按「上次换上时间」从最早的一张轮回，仍然只在本模式库里挑。
   $allF = @(Get-BwModePoolFiles $c $mode)
+  # 2026-12-03「越修越糟」：图池整理只留 12 张做断网轮换，池里就剩十来张在转，
+  # 30 分钟一轮 -> 6 小时又回到同一张，用户看着就是"老是这几张"。
+  # 轮回时把本库「已看过」一并纳入（还是本模式的图，不跨库、不改模式），重复周期拉长；
+  # 「已看过」只是本库下的归档目录，文件还在、不删。
+  $seenDir = ''
+  switch ($mode) {
+    'focus'   { $seenDir = Join-Path ([string]$c.spotlight_save_dir) '已看过' }
+    'bing'    { $seenDir = Join-Path ([string]$c.bing_save_dir) '已看过' }
+    'commons' { $seenDir = Join-Path (Get-BwSrcDir $c 'commons') '已看过' }
+    'picsum'  { $seenDir = Join-Path (Get-BwSrcDir $c 'picsum') '已看过' }
+  }
+  if ($seenDir -and (Test-Path -LiteralPath $seenDir)) {
+    try {
+      $allF += @(Get-ChildItem -LiteralPath $seenDir -Filter *.jpg -File -ErrorAction SilentlyContinue)
+    } catch { Log ('读本库「已看过」失败(跳过): ' + $seenDir + ' ' + $_.Exception.Message) 'WARN' }
+  }
   if ($allF.Count -eq 0) { return $false }
   $hat = $null
   try { $hat = Get-BwHistAt $s } catch { $hat = $null }
