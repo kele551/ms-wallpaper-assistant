@@ -73,7 +73,7 @@ except Exception:                               # noqa: BLE001
     _report = _ReportStub()
 
 
-def _maybe_report(event, exc=None, d=None):
+def _maybe_report(event, exc=None, d=None, diag=None):
     """真实错误点统一入口：异步上报，永不阻塞、永不抛异常。"""
     try:
         import threading as _th
@@ -81,7 +81,7 @@ def _maybe_report(event, exc=None, d=None):
         def _work():
             try:
                 _report.report(event, exc, base=base, cache_dir=base,
-                               version=VERSION, build_id=VERSION)
+                               version=VERSION, build_id=VERSION, diag=diag)
             finally:
                 _write_report_status(base)
         _th.Thread(target=_work, daemon=True).start()
@@ -152,7 +152,7 @@ def _start_report_bridge(d, interval=2.0):
         pass
 
 
-VERSION = '2.5.5'
+VERSION = '2.5.6'
 # 【2026-10-16 升级通道加固】内置的 Ed25519 **公钥**（离线生成，公开无妨、本来就要随程序分发）。
 # 升级源 version.json 必须带一份同目录的 `version.json.sig`（128 个十六进制字符 = 64 字节签名），
 # 用这把公钥验过才认；验不过 / 没签名 / 签名格式不对，一律**拒绝**（fail-closed，见 mode_verify_update）。
@@ -883,14 +883,15 @@ def run_cycle(d):
     return ps(os.path.join(d, 'core.ps1'), ['-Cycle'], no_window=True)
 
 
-# 到点换图这一次最多等多久（秒）。core.ps1 自己「先抓本源」硬截止 150 秒，
-# 这里必须再留出收尾余量（选图、落盘、写日志）。2026-11-29 实测：以前写成同一个 150，
-# 硬截止刚到就被守护杀掉 —— core 已抓完却没时间收尾，只好再走本地兜底（157.4 秒才换成），
-# 错误摘要里留下一条「准时换图超时」的假故障。改成 175 秒，给 25 秒收尾。
-QUICK_TIMEOUT_S = 175
+# 到点换图这一次最多等多久（秒）。
+# 2026-12-03 用户「175 秒超时到底是什么」：core.ps1 -Quick 已改成**本地优先、零网络**
+# （只要本地有图就当场换，网络抓源只在本地一张都没有时才试、硬截止 20 秒），
+# 还剩 25 秒预算跳过百叶窗动画。正常 3~10 秒回来，这里给 75 秒已经极宽松；
+# 再留 175 秒只会让一台慢机器每半小时白挂 3 分钟、还刷一条假故障。
+QUICK_TIMEOUT_S = 75
 # 抓源失败/超时后，改用「本地库不联网」兜底这一步最多等多久（秒）。
-# 这一步只扫本地文件、不联网，正常 3~10 秒，60 秒足够。
-LOCAL_ONLY_TIMEOUT_S = 60
+# 这一步只扫本地文件、不联网，正常 3~10 秒，45 秒足够。
+LOCAL_ONLY_TIMEOUT_S = 45
 
 
 def quick_swap(d):
@@ -1249,7 +1250,15 @@ def mode_daemon(d):
                 # 超时 / 起不来都必须当场落一条日志，不许静默 —— 用户要的正是
                 # 「换图停了，日志必须如实说出为什么」。
                 ok = False
-                _maybe_report('准时换图异常', exc=exq, d=d)
+                # 收集诊断上下文：随每条错误上报传到服务端（diag字段白名单已在错误上报.py 中加入）
+                elapsed = time.time() - t_swap_start
+                diag = {
+                    'mode': 'quick_swap',
+                    'elapsed_s': int(elapsed),
+                    'timeout_s': QUICK_TIMEOUT_S,
+                    'fallback': 'none',   # 本地兜底在下一轮才重跑，这里如实写 none
+                }
+                _maybe_report('准时换图异常', exc=exq, d=d, diag=diag)
                 if isinstance(exq, subprocess.TimeoutExpired):
                     _note(d, '[ERR] 准时换图超时：core.ps1 -Quick 超过 %d 秒仍未返回，已中止，%d 秒后重试'
                              % (QUICK_TIMEOUT_S, RETRY_S))

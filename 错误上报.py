@@ -46,7 +46,8 @@ _PROJECT = 'wallpaper'          # 各项目复制后只改这一行
 _FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
               'version', 'build_id', 'provider', 'day')
 _FIELDS_V2 = _FIELDS_V1 + ('fingerprint', 'kind', 'severity', 'session_id',
-                           'os', 'arch', 'breadcrumbs')
+                           'os', 'arch', 'breadcrumbs',
+                           'diag_mode', 'diag_elapsed_s', 'diag_timeout_s', 'diag_fallback')
 
 # 脱敏正则：命中即替换为占位，绝不外发原文
 _RE_URL = re.compile(r'https?://[^\s\'"<>]+', re.I)
@@ -448,8 +449,12 @@ def preview():
 
 
 def report(event, exc=None, base='', cache_dir='', version='', build_id='',
-           provider='', kind='error', severity='error'):
-    """上报一次错误。任何异常都吞掉，只更新本机状态，绝不影响调用方。"""
+           provider='', kind='error', severity='error', diag=None):
+    """上报一次错误。任何异常都吞掉，只更新本机状态，绝不影响调用方。
+
+    diag: 结构化诊断上下文，键如 diag_mode / diag_elapsed_s / diag_timeout_s /
+    diag_fallback，随 row 一起发到服务端，便于按诊断字段筛选/统计。
+    """
     global _last, _base, _cache_dir, _version, _build_id, _provider, _preview
     try:
         if base and not _base:
@@ -490,6 +495,7 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
                 _last = {'ok': None, 'msg': '限频跳过', 'ts': int(now)}
                 return False
             _sent[fp] = now
+        dg = diag or {}
         row = {
             'project': cfg['project'],
             'report_id': hashlib.sha256((uuid.uuid4().hex + str(time.time())).encode()).hexdigest(),
@@ -508,6 +514,10 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
                 platform.system(), platform.system().lower()[:12]),
             'arch': (platform.machine() or '').lower()[:16],
             'breadcrumbs': _breadcrumb_str(),
+            'diag_mode': _scrub(str(dg.get('mode', '')))[:40],
+            'diag_elapsed_s': int(dg.get('elapsed_s', 0)) if dg.get('elapsed_s') is not None else '',
+            'diag_timeout_s': int(dg.get('timeout_s', 0)) if dg.get('timeout_s') is not None else '',
+            'diag_fallback': str(dg.get('fallback', ''))[:24],
         }
         keep = _FIELDS_V1 if _schema_v2 is False else _FIELDS_V2
         row = {k: v for k, v in row.items() if k in keep}
@@ -596,6 +606,39 @@ def _write_marker(clean):
     })
 
 
+def _pid_alive(pid):
+    """这个 pid 现在还活着吗（Windows OpenProcess + GetExitCodeProcess，259 = STILL_ACTIVE）。
+
+    2026-12-03 用户「上次异常退出 56 条/天，报成异常就是误报」：
+    单文件打包是父+子两个进程共用一个数据目录、同一个角色名，父进程先退时会把
+    运行标记写成 clean=true，子进程启动时又写回 clean=false —— 于是「上一次没干净收尾」
+    这类记录里混进了大量「其实另一个进程还活着」的假崩溃。这里先问一句 pid 还活着没有。
+    """
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))       # QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong(0)
+        k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return code.value == 259                          # STILL_ACTIVE
+    except Exception:
+        return False
+
+
+def _dump_has_crash(ts):
+    """崩溃转储.txt 里有没有落在「那次运行期间或之后」的记录（真崩溃的唯一硬证据）。"""
+    try:
+        p = os.path.join(_cache_dir or _base, '崩溃转储.txt')
+        if not os.path.isfile(p):
+            return False
+        return os.path.getmtime(p) >= float(ts) - 5
+    except Exception:
+        return False
+
+
 def _boot_ts():
     """本机这次开机的时刻（epoch 秒）；拿不到返回 0。
 
@@ -612,9 +655,15 @@ def _boot_ts():
 
 
 def _detect_last_crash():
-    """上次运行标记没被正常收尾 → 补发一条 crash，并带上当时的动作序列。
+    """上次运行标记没被正常收尾 → 按证据分两种记，别再一律当 fatal 崩溃。
 
-    已开机时间晚于标记时间 = 上一轮是被关机/重启带走的，不是崩溃，按 info 记一笔。
+    2026-12-03 用户「上次异常退出 56 条/天，报成异常就是误报」定下的口径：
+      · 标记里的进程**还活着** → 同目录还有进程在跑（单文件双进程 / 另一个角色没退），
+        标记被覆盖，不算崩溃，什么都不发；
+      · 被关机/重启带走 → 记 info「上次关机未收尾」（2026-12-02 已有）；
+      · 有真崩溃线索（崩溃转储在标记时间之后有新增，或留下动作序列）→ 记 fatal「上次异常退出」；
+      · 剩下那些什么线索都没有的（多半是任务管理器结束进程、用户直接关窗口） →
+        记 session/warning「上次未正常收尾」，**不再算崩溃**，不拉低无错会话率。
     """
     d = _rjson(_MARK_TMPL % _role, None)
     if not isinstance(d, dict) or d.get('clean', True):
@@ -623,16 +672,23 @@ def _detect_last_crash():
     age = time.time() - ts
     if age < 30:          # 可能是刚被强杀又立刻重启，太短不算崩溃
         return
+    pid = int(d.get('pid') or 0)
+    if pid and pid != os.getpid() and _pid_alive(pid):
+        return            # 那个进程还在跑，标记不是"没收尾"，是同一个目录里另一个进程写的
     boot = _boot_ts()
     if boot and ts < boot - 5:
         report('上次关机未收尾', base=_base, cache_dir=_cache_dir,
                version=d.get('version') or _version, kind='session', severity='info')
         return
+    crumbs = d.get('breadcrumbs')
     global _breadcrumbs
-    if isinstance(d.get('breadcrumbs'), str) and d['breadcrumbs']:
-        _breadcrumbs = [x for x in d['breadcrumbs'].split('>') if x][-20:]
-    report('上次异常退出', base=_base, cache_dir=_cache_dir,
-           version=d.get('version') or _version, kind='crash', severity='fatal')
+    if isinstance(crumbs, str) and crumbs.strip() and _dump_has_crash(ts):
+        _breadcrumbs = [x for x in crumbs.split('>') if x][-20:]
+        report('上次异常退出', base=_base, cache_dir=_cache_dir,
+               version=d.get('version') or _version, kind='crash', severity='fatal')
+        return
+    report('上次未正常收尾', base=_base, cache_dir=_cache_dir,
+           version=d.get('version') or _version, kind='session', severity='warning')
 
 
 def _excepthook(exc_type, exc, tb):

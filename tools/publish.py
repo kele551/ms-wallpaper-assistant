@@ -1131,7 +1131,7 @@ def cmd_release(ver, skip_build=False, notes_file=None):
     #    **main 最后推**（升级源就是 main 上那份 version.json，它一上线全体老用户立刻
     #    开始提示升级，那时附件必须已经躺好，否则用户点了个 404）。
     git_commit_and_tag(ver, ['docs/CHANGELOG.md', 'README.md', 'core.ps1', 'menu.ps1',
-                             'launcher.py', 'build-exe.py', '_ed25519.py', '使用说明.txt',
+                             'launcher.py', '错误上报.py', 'build-exe.py', '_ed25519.py', '使用说明.txt',
                              'version.json', 'version.json.sig',
                              'panel.html', 'tools/embed_panel.py', 'tools/sign_version_json.py',
                              'tools/drill_upgrade.ps1', 'tools/drill_launcher_update.ps1',

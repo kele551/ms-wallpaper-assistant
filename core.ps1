@@ -2940,12 +2940,22 @@ function Set-BwWall([string]$path) {
   $target = Get-BwArtFitWall $path
   if (-not $target) { $target = $path }
   $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper
+  # 2026-12-03 别的机器上到点换图卡到 175 秒：这一段里最贵的是「百叶窗动画」和「小图合成」，
+  # 都是观感上的事、不该让步进（feed）去卡住换图。给 -Quick 一条总预算：超过 25 秒就跳过动画，
+  # 直接把桌面设成目标图，并在日志里留一行，免得下次又猜。
+  $spentQ = -1
+  if ($script:BwQuickBudget -and $script:BwSwapT0) {
+    try { $spentQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds } catch { $spentQ = -1 }
+  }
+  $skipFx = ($spentQ -ge 25)
   # 2026-11-07 用户「我要的是整个桌面」：换图前先放一遍整屏百叶窗（桌面真的在动，不是面板）。
-  if (($cur -ne $target) -and ((Get-BwDesktopFx) -eq 'blinds')) {
+  if (($cur -ne $target) -and ((Get-BwDesktopFx) -eq 'blinds') -and (-not $skipFx)) {
     try { [void](Invoke-BwDesktopBlindsWin $cur $target) } catch {}
     # 2026-11-07 用户「首尾有拖延」：动画结束时壁纸已经设好了，
     # 这里再读一次注册表确认；已经是目标就跳过下面那次重复的 SPI（它要 ~0.5 秒）。
     try { $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper } catch {}
+  } elseif ($skipFx) {
+    Log ('准时换图: 已用 ' + $spentQ + ' 秒，跳过百叶窗动画直接设桌面(不让动画拖住换图)') 'WARN'
   }
   if ($cur -and ($cur -eq $target)) {
     # 2026-10-17: 图没变, 但“填充方式”可能在开机/重启后被系统重置成居中 ——
@@ -10055,6 +10065,12 @@ function Invoke-BwOnTimeSwap {
     # 到点先整理当前模式库 —— 看过的移进本库「已看过」(可还原), 没看过的不足阈值就后台补新图。
     # 整理只动池子, 不占换图节拍; 出错也只记 WARN, 不影响这次换图。
     try { [void](Invoke-BwPoolMaintain $s $mode $tag -NoRefill) } catch { Log ('图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+    # 2026-12-03：图池维护也是耗时大头（大库 + 杀软扫描时每张都要摸一遍），超 5 秒就记一行，
+    # 下次别的机器再报 175 秒，日志里能直接看出是哪一段吃的。
+    if ($script:BwSwapT0) {
+      $elM = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
+      if ($elM -ge 5) { Log ('准时换图: 图池维护用了 ' + $elM + ' 秒') 'WARN' }
+    }
     $pools = @()
     $pools += [PSCustomObject]@{ Tag = $tag; Files = @(Get-BwRotPool) }
     $gs = Get-BwScreenSize
@@ -10091,7 +10107,7 @@ function Invoke-BwOnTimeSwap {
         # 把刚换上的(已进 rot)和其余已用过的图一并从队列剔除, 面板数字即刻真实。
         if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
         Save-BwStateKeepFav $s
-        Log ('准时换图(本地零等待) -> ' + $f.Name + ' [' + $pool.Tag + ']')
+        Log ('准时换图(本地零等待, 用时 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒) -> ' + $f.Name + ' [' + $pool.Tag + ']')
         return $true
       }
     }
@@ -10132,7 +10148,10 @@ function Invoke-BwOnTimeSwap {
     }
     # 2026-12-02 用户「该切换的时候，它不切换」：本模式库还有图（哪怕都看过了）时，
     # **当场先换**，联网抓新图交给后台补货，绝不再让桌面等一两分钟。
-    if (($env:BW_LOCAL_ONLY -ne '1') -and ($mode -ne 'bing')) {
+    # 2026-12-03 用户「175 秒超时到底是什么」：到点换图**一律本地优先**，不再看 BW_LOCAL_ONLY
+    # —— 只要本地有图（本库或其它库），当场就换，网络抓源整段跳过。别的机器上一天十几条
+    # 175 秒超时，就是这段网络兜底（100 秒抓源 + 40 秒硬截止 + 下载 90 秒）叠出来的。
+    if ($mode -ne 'bing') {
       $modeFiles = @(Get-BwModePoolFiles $c $mode)
       if ($modeFiles.Count -gt 0) {
         if (Invoke-BwRecycleSwap $s $c $mode $sar $cur $tag) {
@@ -10157,8 +10176,8 @@ function Invoke-BwOnTimeSwap {
     if ($env:BW_LOCAL_ONLY -eq '1') {
       Log ('准时换图: 本地兜底模式(不联网), 直接从本地库挑(模式 ' + $mode + ' 不变)')
     } else {
-      $global:BWHardDeadline = $swapT0.AddSeconds(40)
-      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 40 秒, 给换图收尾留足余量) -> 抓不到就借库 / 轮回复用')
+      $global:BWHardDeadline = $swapT0.AddSeconds(20)
+      Log ('准时换图: 开始 -> 模式 ' + $mode + '，本地实在一张都没有，才抓本源(硬截止 20 秒)')
       try {
         $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
         if ($ownTag) {
@@ -10178,8 +10197,8 @@ function Invoke-BwOnTimeSwap {
             # 抓回来当场换掉 -> 队列永远是 0。现在一次抓 2 张(150 秒预算够两张, 单张实测约 68 秒),
             # 换掉一张后队列还能剩 1 张, 下一轮再抓 2 张, 队列数字逐轮累积, 面板不再显示空。
             $fetchN = 1
-            if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 3) }
-            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 2 -MaxSeconds 25) }
+            if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 2) }
+            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 2 -MaxSeconds 20) }
             $ownGot = @($got).Count
             Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
             # 2026-11-29 用户「没图片就去找图片」: 本模式这一轮一张没抓到(随拍源常出无题名废片,
@@ -10187,7 +10206,7 @@ function Invoke-BwOnTimeSwap {
             # 补进聚焦库后到点换图可直接借, 队列才有真实数字。必应模式不参与(每日一换)。
             if (($ownGot -eq 0) -and ($mode -ne 'focus')) {
               try {
-                $fb = @(Invoke-SpotlightFetch -count 2 -Quiet -ForceDue -MaxTries 3)
+                $fb = @(Invoke-SpotlightFetch -count 1 -Quiet -ForceDue -MaxTries 2)
                 Log ('准时换图: 本模式(' + $ownTag + ') 一张没抓到, 改抓聚焦源补货 -> 新增 ' + @($fb).Count + ' 张(换图可借)')
               } catch { Log ('准时换图: 改用聚焦源补货失败(不影响换图): ' + $_.Exception.Message) 'WARN' }
             }
@@ -16175,6 +16194,8 @@ if ($Quick) {
   # 2026-12-02：先结束卡死的上一轮，再抢「一次只许一轮换图」的闸（抢不到就快速返回，不排队）。
   Stop-BwStaleQuickSwap
   $script:BwSwapT0 = Get-Date
+  # 2026-12-03：这一轮走「总预算」—— 选图/合成/动画加起来超过 25 秒，就不再放动画、直奔设桌面。
+  $script:BwQuickBudget = $true
   $rcQ = 1
   if (Wait-BwSwapMutex 2500) {
     try { if (Invoke-BwOnTimeSwap) { $rcQ = 0 } } catch { $rcQ = 1 } finally { Release-BwSwapMutex }
