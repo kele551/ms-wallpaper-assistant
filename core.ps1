@@ -981,7 +981,7 @@ function Test-BwIsLoopbackHttp([string]$url) {
   return ([string]$url) -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?($|/)'
 }
 # 升级请求一律直连(不绕本机代理: 本机代理可能正是狐径, 而 Gitee 本来就直连更快)
-function Get-BwBytes([string]$url, [int]$timeoutSec = 20) {
+function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0) {
   # 2026-10-12 (审查 P1): 原来用 WebClient.DownloadData —— $timeoutSec 根本没接到任何超时设置上,
   # 坏网口一次能挂满默认 100 秒, 三次重试叠加更久(后台巡检被一个死地址拖成好几分钟)。
   # 换 HttpWebRequest 显式设 Timeout/ReadWriteTimeout。
@@ -1000,14 +1000,27 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20) {
     if (($left * 1000) -lt $toMs) { $toMs = [int]($left * 1000) }
     $maxTry = 1
   }
+  # 2026-12-03 用户「抓图偶发卡死」实测: 同一个 Commons 接口连打 12 次, 有 2~3 次会挂满超时,
+  # 其余 1~4 秒就回 —— 不是被反爬, 是链路偶发挂住。原来 3 次 × 25 秒 = 一个请求能挂 75 秒,
+  # 一轮抓取被它拖垮, 日志里看着就是"图荒"。
+  # $capPerTryMs > 0 时改成"按总预算花": $timeoutSec 变成这次调用的总时长上限, 单次尝试不超过 cap,
+  # 失败立刻重来。时间花在多试几次上, 而不是干等一次。下载图片/升级包仍走原逻辑(不传这个参数)。
+  $budget = $toMs
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
   for ($try = 1; $try -le $maxTry; $try++) {
+    $attemptMs = $toMs
+    if ($capPerTryMs -gt 0) {
+      $remain = $budget - [int]$sw.ElapsedMilliseconds
+      if ($remain -le 1200) { break }
+      $attemptMs = [Math]::Min($capPerTryMs, $remain)
+    }
     try {
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       $req = [System.Net.HttpWebRequest]::Create($url)
       $req.UserAgent = 'MSWallpaperAssistant/2.4.3 (https://github.com/kele551/ms-wallpaper-assistant)'
       $req.Proxy = $null
-      $req.Timeout = $toMs
-      $req.ReadWriteTimeout = $toMs
+      $req.Timeout = $attemptMs
+      $req.ReadWriteTimeout = $attemptMs
       $resp = $req.GetResponse()
       try {
         $stm = $resp.GetResponseStream()
@@ -1017,14 +1030,15 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20) {
         return $ms.ToArray()
       } finally { try { $resp.Close() } catch {} }
     } catch {
-      if ($try -ge 3) { return $null }
-      Start-Sleep -Seconds 2
+      if ($try -ge $maxTry) { return $null }
+      if ($capPerTryMs -gt 0) { Start-Sleep -Milliseconds 250 } else { Start-Sleep -Seconds 2 }
     }
   }
   return $null
 }
 function Get-BwText([string]$url, [int]$timeoutSec = 15) {
-  $b = Get-BwBytes $url $timeoutSec
+  # 2026-12-03: 取接口文本一律带单次 8 秒上限 + 总预算, 坏链路不会把一轮抓取拖住
+  $b = Get-BwBytes $url $timeoutSec 8000
   if (-not $b) { return '' }
   return [System.Text.Encoding]::UTF8.GetString($b)
 }
@@ -10105,8 +10119,8 @@ function Invoke-BwOnTimeSwap {
     if ($env:BW_LOCAL_ONLY -eq '1') {
       Log ('准时换图: 本地兜底模式(不联网), 直接从本地库挑(模式 ' + $mode + ' 不变)')
     } else {
-      $global:BWHardDeadline = $swapT0.AddSeconds(110)
-      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 110 秒, 给换图收尾留足余量) -> 抓不到就借库 / 轮回复用')
+      $global:BWHardDeadline = $swapT0.AddSeconds(40)
+      Log ('准时换图: 开始 -> 模式 ' + $mode + '，先抓本源(硬截止 40 秒, 给换图收尾留足余量) -> 抓不到就借库 / 轮回复用')
       try {
         $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
         if ($ownTag) {
@@ -10125,9 +10139,9 @@ function Invoke-BwOnTimeSwap {
             # 2026-11-29 用户「所有模式都必须显示队列数字，不能显示都是空」: 原来一次只抓 1 张,
             # 抓回来当场换掉 -> 队列永远是 0。现在一次抓 2 张(150 秒预算够两张, 单张实测约 68 秒),
             # 换掉一张后队列还能剩 1 张, 下一轮再抓 2 张, 队列数字逐轮累积, 面板不再显示空。
-            $fetchN = 2
-            if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 10) }
-            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 5 -MaxSeconds 100) }
+            $fetchN = 1
+            if ($mode -eq 'focus') { $got = @(Invoke-SpotlightFetch -count $fetchN -Quiet -ForceDue -MaxTries 3) }
+            else { $got = @(Invoke-BwSrcFetch -key $mode -count $fetchN -Quiet -Force -MaxTries 2 -MaxSeconds 25) }
             $ownGot = @($got).Count
             Log ('准时换图: 先执行本模式(' + $ownTag + ')抓取 -> 新增 ' + $ownGot + ' 张')
             # 2026-11-29 用户「没图片就去找图片」: 本模式这一轮一张没抓到(随拍源常出无题名废片,
@@ -10135,7 +10149,7 @@ function Invoke-BwOnTimeSwap {
             # 补进聚焦库后到点换图可直接借, 队列才有真实数字。必应模式不参与(每日一换)。
             if (($ownGot -eq 0) -and ($mode -ne 'focus')) {
               try {
-                $fb = @(Invoke-SpotlightFetch -count 2 -Quiet -ForceDue -MaxTries 10)
+                $fb = @(Invoke-SpotlightFetch -count 2 -Quiet -ForceDue -MaxTries 3)
                 Log ('准时换图: 本模式(' + $ownTag + ') 一张没抓到, 改抓聚焦源补货 -> 新增 ' + @($fb).Count + ' 张(换图可借)')
               } catch { Log ('准时换图: 改用聚焦源补货失败(不影响换图): ' + $_.Exception.Message) 'WARN' }
             }
@@ -10177,11 +10191,11 @@ function Invoke-BwOnTimeSwap {
         } catch {}
       }
     }
-    # 2026-12-02 自保：整段已经跑了 150 秒就别再往下找（守护 175 秒硬超时，留 25 秒余量）。
+    # 2026-12-02 自保：整段已经跑了 45 秒就别再往下找（守护 175 秒硬超时，留足余量给本地兜底）。
     # 返回失败，守护会立刻用 BW_LOCAL_ONLY=1 再跑一次纯本地换图（实测 6 秒），图一定换得掉。
     if ($script:BwSwapT0) {
       $elQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
-      if ($elQ -ge 150) {
+      if ($elQ -ge 45) {
         Log ('快速换图: 已用 ' + $elQ + ' 秒，不再继续找图（避免拖到 175 秒超时），交给本地兜底') 'WARN'
         return $false
       }
