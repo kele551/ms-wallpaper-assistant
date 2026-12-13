@@ -311,11 +311,20 @@ def _enqueue(row, delay=0):
     _ensure_worker()
 
 
+def _missing_col(detail):
+    """从 PostgREST 的 400 里抠出到底哪个列不存在（拿不到就空串）。"""
+    m = re.search(r"['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s+column", detail or '')
+    if m:
+        return m.group(1)
+    m = re.search(r'column\s+["\']?([A-Za-z_][A-Za-z0-9_]*)', detail or '')
+    return m.group(1) if m else ''
+
+
 def _send(row):
-    """发一条。返回 (ok, msg, 缺列)。缺列说明服务端还是 v1 结构。"""
+    """发一条。返回 (ok, msg, 缺列, 服务端原话)。缺列说明服务端少列。"""
     cfg = _load(_base, _cache_dir)
     if not cfg:
-        return False, '用户已关闭上报', False
+        return False, '用户已关闭上报', False, ''
     body = json.dumps(row, ensure_ascii=False).encode('utf-8')
     import urllib.request
     import urllib.error
@@ -331,7 +340,7 @@ def _send(row):
     try:
         with urllib.request.urlopen(req, timeout=8) as r:
             code = r.getcode()
-        return 200 <= code < 300, 'HTTP %d' % code, False
+        return 200 <= code < 300, 'HTTP %d' % code, False, ''
     except urllib.error.HTTPError as e:
         detail = ''
         try:
@@ -339,9 +348,9 @@ def _send(row):
         except Exception:
             pass
         missing = ('PGRST204' in detail) or ('column' in detail and 'does not exist' in detail)
-        return False, 'HTTP %d%s' % (e.code, ' 缺列' if missing else ''), missing
+        return False, 'HTTP %d%s' % (e.code, ' 缺列' if missing else ''), missing, detail
     except Exception as e:
-        return False, '上报失败(已忽略): %s' % type(e).__name__, False
+        return False, '上报失败(已忽略): %s' % type(e).__name__, False, ''
 
 
 def _worker_loop():
@@ -367,19 +376,36 @@ def _worker_loop():
                 time.sleep(1.0)
                 continue
             _rate['n'] += 1
-        row = item['row']
-        # 旧库降级：只留 v1 字段
+        raw = item['row']
+        # 旧库降级：只留 v1 字段。会话心跳（关机/正常退出/未正常收尾）在旧库里会变成
+        # 一条看不出是会话的 error 行，只会把错误榜灌满，旧库直接不发。
         if _schema_v2 is False:
-            row = {k: v for k, v in row.items() if k in _FIELDS_V1}
-        ok, msg, missing = _send(row)
+            if raw.get('kind') == 'session':
+                continue
+            row = {k: v for k, v in raw.items() if k in _FIELDS_V1}
+        else:
+            row = dict(raw)
+        ok, msg, missing, detail = _send(row)
         if missing and _schema_v2 is not False:
+            col = _missing_col(detail)
+            # 只差诊断扩展列（diag_*）时，v2 核心列其实都在 —— 去掉这几列照发，
+            # 绝不因为库里没建 diag_* 就把整台机器永久降级成 9 字段（那样指纹/kind 全丢）。
+            if col.startswith('diag_') or ('diag' in detail and col):
+                item['row'] = {k: v for k, v in raw.items() if not k.startswith('diag_')}
+                item['tries'] += 1
+                item['next'] = time.time() + 2
+                with _lock:
+                    _queue.append(item)
+                continue
             _set_capability(False)
-            item['row'] = {k: v for k, v in item['row'].items() if k in _FIELDS_V1}
+            item['row'] = {k: v for k, v in raw.items() if k in _FIELDS_V1}
             item['tries'] += 1
             item['next'] = time.time() + 2
             with _lock:
                 _queue.append(item)
             continue
+        if ok and _schema_v2 is None and ('kind' in row):
+            _set_capability(True)
         if ok:
             with _lock:
                 _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}
@@ -749,13 +775,27 @@ def _flush(budget=4.0):
             break
         row = item.get('row') or {}
         if _schema_v2 is False:
+            if row.get('kind') == 'session':
+                continue
             row = {k: v for k, v in row.items() if k in _FIELDS_V1}
         try:
-            ok, msg, missing = _send(row)
+            ok, msg, missing, detail = _send(row)
         except Exception as e:
-            ok, msg, missing = False, '上报失败(已忽略): %s' % type(e).__name__, False
+            ok, msg, missing, detail = False, '上报失败(已忽略): %s' % type(e).__name__, False, ''
         if missing:
+            col = _missing_col(detail)
+            if (col.startswith('diag_') or 'diag' in detail) and col:
+                item['row'] = {k: v for k, v in (item.get('row') or {}).items()
+                               if not k.startswith('diag_')}
+                item['tries'] = int(item.get('tries', 0)) + 1
+                if item['tries'] <= len(_BACKOFF):
+                    item['next'] = time.time() + _BACKOFF[min(item['tries'] - 1, len(_BACKOFF) - 1)]
+                    with _lock:
+                        _queue.append(item)
+                continue
             _set_capability(False)
+        if ok and _schema_v2 is None and ('kind' in row):
+            _set_capability(True)
         if ok:
             with _lock:
                 _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}

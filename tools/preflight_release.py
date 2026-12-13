@@ -82,7 +82,7 @@ def _sign_key_path():
             return p
     except Exception:
         pass
-    p = r'F:\Harness\secrets\raw\mwa-ed25519.key'
+    p = r'F:\AgentWorkspace\secrets\raw\mwa-ed25519.key'
     return p if os.path.isfile(p) else ''
 
 # 仓库根：本脚本既可能躺在**仓库**里的 <仓库>\tools\（随仓库入库的那份，源码就在上一级），
@@ -1054,7 +1054,7 @@ else:
     # 解析出来后注入子进程，免得"每次发版都要人先在会话里 set 一遍"。
     _env['MWA_ED25519_KEY'] = _sign_key_path()
     if not _shutil.which('git'):
-        for _d in (r'F:\Harness\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
+        for _d in (r'F:\AgentWorkspace\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
                    r'C:\Program Files\Git\cmd'):
             if os.path.isdir(_d):
                 _env['PATH'] = _d + os.pathsep + _env.get('PATH', '')

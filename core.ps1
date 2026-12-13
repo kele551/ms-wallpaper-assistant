@@ -1540,7 +1540,18 @@ function Invoke-BwScriptUpdate {
   # 下载 -> 校验 -> 落地
   $plan = @()
 if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' + [string]$info.version) }
-  foreach ($nm in @('core.ps1', 'menu.ps1')) {
+  # 2026-12-13：脚本热更名单不再写死 core.ps1/menu.ps1，按升级源 scripts 段的键走 ——
+  # 这样错误上报.py 这类不被 exe 重打包的辅助模块也能单独热更（错误上报模块曾长期停在旧版发 9 字段）。
+  $names = @('core.ps1', 'menu.ps1')
+  try {
+    if ($info.scripts) {
+      foreach ($p in @($info.scripts.PSObject.Properties)) {
+        $k = [string]$p.Name
+        if ($k -and ($names -notcontains $k) -and ($k -match '^[A-Za-z0-9_\u4e00-\u9fa5\.\-]+\.(ps1|py)$')) { $names += $k }
+      }
+    }
+  } catch {}
+  foreach ($nm in $names) {
     $node = $null
     try { if ($info.scripts -and $info.scripts.PSObject.Properties[$nm]) { $node = $info.scripts.PSObject.Properties[$nm].Value } } catch {}
     if (-not $node) { continue }
