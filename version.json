@@ -1,24 +1,24 @@
 {
-  "version": "2.5.7",
-  "min_launcher": "2.5.7",
+  "version": "2.5.8",
+  "min_launcher": "2.5.8",
   "notes": "",
   "scripts": {
     "core.ps1": {
-      "sha256": "A490DE9981D4FF1814005644A0C459261274C821DE225C10F7354850EF4AF780",
+      "sha256": "D6C32606FCEF4A9D4DCFD910B07A75533AA8856ED467A8201659E4CA3BFA18DA",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {
-      "sha256": "FBADEC38C0ED429F57B3E8AA047247259A28BA35ADE68B0BB3CACCD865294D7D",
+      "sha256": "F7873363136A16CEC4722EEAB83F11F057A28CC5242AFD75831C4F1036FC9062",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/menu.ps1"
     },
     "错误上报.py": {
-      "sha256": "2217FD97EEBC5FA7862E57F4D54FA7C8118BEEF22C33DE35ADE837F50274943F",
+      "sha256": "0B7EC2D35102AAFA231696B2AC1271999D2178E67FFA150D0CCAD5B0F03BF740",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/%E9%94%99%E8%AF%AF%E4%B8%8A%E6%8A%A5.py"
     }
   },
   "launcher": {
-    "sha256": "F37848536BA3093ABB638AF0FF960F15DE5605067A8E0380031571446A9CA54C",
-    "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/download/v2.5.7/MSWallpaperAssistant-v2.5.7.exe",
-    "size": 14893694
+    "sha256": "5BEDA15C56474A0BAD394480F77AD316F17E432CF02406F9AFDCEA564CEC3E15",
+    "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/download/v2.5.8/MSWallpaperAssistant-v2.5.8.exe",
+    "size": 14923014
   }
 }

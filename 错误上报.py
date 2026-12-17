@@ -65,6 +65,9 @@ _MARK_TMPL = '运行标记-%s.json'
 _CAP_NAME = '上报能力.json'
 _SWITCH_NAME = '远端开关.json'
 
+# 会话心跳的四个事件名。旧库降级后九字段里没有 kind，只能靠事件名兜底识别；
+# 老版本积压在 上报队列-<role>.jsonl 里的条目也是靠这一条拦住（2026-12-17）。
+_SESSION_EVENTS = ('退出:正常', '退出:异常', '上次关机未收尾', '上次未正常收尾')
 _EVENT_TTL = 60          # 同指纹 60 秒内只发一条
 _RATE_MAX = 10           # 全局每分钟最多 10 条
 _QUEUE_MAX = 50
@@ -302,10 +305,32 @@ def _save_queue():
     _wjson(_QUEUE_NAME, data[-_QUEUE_MAX:])
 
 
-def _enqueue(row, delay=0):
+def _is_session(item, row):
+    """一条队列条目是不是会话心跳。
+
+    优先用入队的 meta kind；缺 meta 时看未裁剪的 kind；两者都没有（老版本积压
+    在盘上队列里的九字段条目）才按事件名认。
+    """
+    k = (item or {}).get('kind') or (row or {}).get('kind')
+    if k:
+        return k == 'session'
+    return (row or {}).get('event') in _SESSION_EVENTS
+
+
+def _enqueue(row, delay=0, kind=''):
+    """kind 只在内存里当元数据用，绝不发给服务端。
+
+    2026-12-17 踩到的坑：旧库降级时 row 会被裁成 v1 九字段，kind 已被裁掉，
+    worker 里再按 row.get('kind')=='session' 判断永远不成立，会话心跳就带着
+    空 fingerprint / 空 severity 发出去，服务端 kind 落到默认值 error —— 每天
+    上百条假错误。所以判断依据要在入队时单独留一份。
+    """
     global _queue
     with _lock:
-        _queue.append({'row': row, 'tries': 0, 'next': time.time() + delay})
+        item = {'row': row, 'tries': 0, 'next': time.time() + delay}
+        if kind:
+            item['kind'] = kind
+        _queue.append(item)
         if len(_queue) > _QUEUE_MAX:
             del _queue[:len(_queue) - _QUEUE_MAX]
     _ensure_worker()
@@ -380,7 +405,7 @@ def _worker_loop():
         # 旧库降级：只留 v1 字段。会话心跳（关机/正常退出/未正常收尾）在旧库里会变成
         # 一条看不出是会话的 error 行，只会把错误榜灌满，旧库直接不发。
         if _schema_v2 is False:
-            if raw.get('kind') == 'session':
+            if _is_session(item, raw):
                 continue
             row = {k: v for k, v in raw.items() if k in _FIELDS_V1}
         else:
@@ -550,7 +575,13 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
         with _lock:
             _preview = row
         _wjson(_PREVIEW_NAME, row)
-        _enqueue(row)
+        # 旧库降级：会话心跳只发 v2（session/severity/session_id 都在 v2 里）。
+        # 降级后九字段发出去会变成一条空字段 error 行，只灌噪声 —— 直接不发。
+        if _schema_v2 is False and str(kind or 'error') == 'session':
+            with _lock:
+                _last = {'ok': None, 'msg': '旧库不发会话心跳', 'ts': int(time.time())}
+            return False
+        _enqueue(row, kind=str(kind or 'error'))
         return True
     except Exception as e:
         with _lock:
@@ -758,6 +789,8 @@ def _flush(budget=4.0):
             known = set(x.get('row', {}).get('report_id') for x in _queue)
             for x in rows:
                 if isinstance(x, dict) and isinstance(x.get('row'), dict):
+                    if _schema_v2 is False and _is_session(x, x['row']):
+                        continue      # 老版本积压的会话心跳，旧库降级时不许再发
                     if x['row'].get('report_id') not in known:
                         x['next'] = 0
                         with _lock:
@@ -775,7 +808,7 @@ def _flush(budget=4.0):
             break
         row = item.get('row') or {}
         if _schema_v2 is False:
-            if row.get('kind') == 'session':
+            if _is_session(item, row):
                 continue
             row = {k: v for k, v in row.items() if k in _FIELDS_V1}
         try:

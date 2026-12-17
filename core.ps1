@@ -731,6 +731,11 @@ function Get-BwConfig {
 # 原来默认 'on' = 比屏幕小的图 1:1 居中 + 四周同图模糊; 1920 宽的图放到 2560 屏上
 # 看着像"没铺满"。想要旧观感的人可以在控制台把「小图不放大」打开。
 if (-not $c.PSObject.Properties['art_fit_mode']) { Add-Member -InputObject $c NoteProperty art_fit_mode 'off' -Force }
+  # 2026-12-15 新增: 全屏程序在前台 / 笔记本用电池 -> 到点也不换图(不消耗库存, 恢复后第一轮立刻补换)。
+  # 默认都开 —— 换了也看不见的时候不换, 这本就是用户认同的口径(对标开源动态壁纸引擎的省资源做法)。
+  # 想关: 面板「设置 → 换图」里两个开关关掉, 或手改 config.json 写 off / false / 0 / 关。
+  if (-not $c.PSObject.Properties['pause_fullscreen']) { Add-Member -InputObject $c NoteProperty pause_fullscreen 'on' -Force }
+  if (-not $c.PSObject.Properties['pause_battery'])    { Add-Member -InputObject $c NoteProperty pause_battery 'on' -Force }
   # 本地文件夹图源(2026-10-24 UI 整改新增): 一个目录路径。空串 = 不用这个图源。
   # 老配置里没有这个字段 = 空串 = 行为与以前完全一样(不扫目录、不进队列、不删用户文件)。
   if (-not $c.PSObject.Properties['local_src_dir']) { Add-Member -InputObject $c NoteProperty local_src_dir '' -Force }
@@ -889,6 +894,155 @@ public class BwIdle {
     }
     return [math]::Round(([double]([BwIdle]::IdleMs()) / 60000.0), 1)
   } catch { return 0 }
+}
+
+# ---- 全屏程序 / 电池供电: 到点也不换图 (2026-12-15, 对标开源动态壁纸引擎 Sucrose 的省资源口径) ----
+# 用户口径: 全屏游戏、全屏视频在前台时换了也看不见; 笔记本拔了电源, 换图纯粹白耗。
+# 两条都**不消耗库存**: 只把本轮 $due 压下去, last_swap 不动, 退出全屏 / 插回电源第一轮立刻补换。
+# 开关默认都开, 面板「设置 → 换图」里可以单独关; 手改 config.json 写 off / false / 0 / 关 也认。
+function Test-BwSwitchOn($v, [bool]$def = $true) {
+  if ($null -eq $v) { return $def }
+  if ($v -is [bool]) { return [bool]$v }
+  $s = ([string]$v).Trim().ToLower()
+  if ($s -eq '') { return $def }
+  if (@('off','false','0','no','关','否') -contains $s) { return $false }
+  return $true
+}
+# 前台窗口是不是"真全屏"。
+# 判据: 铺满整块显示器 **且没有标题栏(WS_CAPTION)**。
+# 只看"铺满"会把最大化的浏览器 / Excel 也算成全屏, 那就整天不换图了 —— 用户那边看到的就是
+# 「不换壁纸了」。独占全屏和无边框全屏都没有标题栏, 最大化窗口有, 用这条区分最稳。
+# 返回一句可读的标识(窗口类名 + 尺寸), 空串 = 不是全屏。
+function Test-BwForegroundFullscreen {
+  try {
+    if (-not ('BwForeground' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class BwForeground {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+  [DllImport("user32.dll")] public static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFO mi);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+  [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  const int GWL_STYLE = -16;
+  const int WS_CAPTION = 0x00C00000;
+  public static string FullscreenInfo() {
+    IntPtr h = GetForegroundWindow();
+    if (h == IntPtr.Zero) return "";
+    if (!IsWindowVisible(h)) return "";
+    StringBuilder sb = new StringBuilder(256);
+    GetClassName(h, sb, 256);
+    string cls = sb.ToString();
+    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") return "";
+    RECT wr;
+    if (!GetWindowRect(h, out wr)) return "";
+    IntPtr mon = MonitorFromWindow(h, 2);
+    MONITORINFO mi = new MONITORINFO();
+    mi.cbSize = Marshal.SizeOf(mi);
+    if (!GetMonitorInfo(mon, ref mi)) return "";
+    int monW = mi.rcMonitor.Right - mi.rcMonitor.Left;
+    int monH = mi.rcMonitor.Bottom - mi.rcMonitor.Top;
+    int winW = wr.Right - wr.Left;
+    int winH = wr.Bottom - wr.Top;
+    if (monW <= 0 || monH <= 0) return "";
+    if (winW < (int)(monW * 0.97) || winH < (int)(monH * 0.97)) return "";
+    int style = GetWindowLong(h, GWL_STYLE);
+    if ((style & WS_CAPTION) != 0) return "";
+    return cls + "|" + winW + "x" + winH;
+  }
+}
+'@ -ErrorAction Stop
+    }
+    return [string][BwForeground]::FullscreenInfo()
+  } catch { return '' }
+}
+# 是不是正在用电池。ACLineStatus: 0=用电池, 1=接电源, 255=未知。只有明确"用电池"才算, 未知一律不拦。
+function Test-BwOnBattery {
+  try {
+    if (-not ('BwPower' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class BwPower {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct SYSTEM_POWER_STATUS {
+    public byte ACLineStatus; public byte BatteryFlag; public byte BatteryLifePercent;
+    public byte Reserved1; public int BatteryLifeTime; public int BatteryFullLifeTime;
+  }
+  [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+  public static int Line() {
+    SYSTEM_POWER_STATUS s = new SYSTEM_POWER_STATUS();
+    if (!GetSystemPowerStatus(out s)) return 255;
+    return (int)s.ACLineStatus;
+  }
+}
+'@ -ErrorAction Stop
+    }
+    return ([BwPower]::Line() -eq 0)
+  } catch { return $false }
+}
+# 这一轮该不该暂停。返回一句人话(空串 = 不暂停)。两个开关都可以在面板里关掉。
+function Get-BwPauseReason($c) {
+  try {
+    if (-not $c) { $c = Get-BwConfig }
+    $onFull = $true; $onBatt = $true
+    if ($c.PSObject.Properties['pause_fullscreen']) { $onFull = Test-BwSwitchOn $c.pause_fullscreen $true }
+    if ($c.PSObject.Properties['pause_battery'])    { $onBatt = Test-BwSwitchOn $c.pause_battery $true }
+    if ($onFull) {
+      $fs = Test-BwForegroundFullscreen
+      if ($fs) { return ('全屏程序在前台（' + $fs + '）') }
+    }
+    if ($onBatt -and (Test-BwOnBattery)) { return '正在用电池供电' }
+  } catch { }
+  return ''
+}
+# 暂停 / 恢复的记账。同一条原因最多每 60 分钟记一次日志(笔记本整天用电池时不刷屏),
+# 面板「更换节奏」卡和心跳都从这份文件读"现在为什么没换"。
+function Set-BwPauseState([string]$why) {
+  $f = Join-Path $global:BWRoot 'pause.json'
+  $old = ''; $at = $null
+  try {
+    if (Test-Path -LiteralPath $f) {
+      $pj = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
+      $old = [string]$pj.why
+      try { $at = [datetime]::Parse([string]$pj.at) } catch { $at = $null }
+    }
+  } catch { $old = ''; $at = $null }
+  if ($why) {
+    $need = ($why -ne $old)
+    if (-not $need) {
+      if (-not $at) { $need = $true }
+      elseif (((Get-Date) - $at).TotalMinutes -ge 60) { $need = $true }
+    }
+    if ($need) {
+      Log ('到点但不换图: ' + $why + ', 这轮先不动(不消耗库存), 恢复后第一轮立刻补换')
+      try {
+        $rec = [ordered]@{ why = $why; at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }
+        [IO.File]::WriteAllText($f, ($rec | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+      } catch {}
+    }
+    return
+  }
+  if ($old) {
+    Log ('恢复换图: 之前是「' + $old + '」, 现在按节拍继续')
+    # 2026-12-15: 恢复不靠删文件, 改成写一条空原因 —— 有些机器/安全软件会"删了还在",
+    # 靠删除的话"暂停中"会一直挂在面板上, 用户以为程序坏了。空 why 就是没暂停。
+    try {
+      $rec = [ordered]@{ why = ''; at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }
+      [IO.File]::WriteAllText($f, ($rec | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+  }
+}
+function Get-BwPauseState {
+  $f = Join-Path $global:BWRoot 'pause.json'
+  if (-not (Test-Path -LiteralPath $f)) { return $null }
+  try { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
 
 # 把 config 里那几个数字一次性夹回范围并落盘, 返回改了哪些(没改就是空数组)。
@@ -3555,6 +3709,55 @@ function Test-BwAspectFit([double]$imgAr, [double]$screenAr) {
   }
   $trimH = ($screenAr - $imgAr) / $screenAr
   return ($trimH -le $tol)
+}
+# 2026-12-15 多屏适配: Windows 对每块显示器都用同一张图按"填充"铺满, 所以只按主屏比例合闸的图,
+# 在副屏上可能被裁掉一大截(副屏 16:9、主屏 21:9 这类组合最明显)。
+# 口径: **每块屏都要合闸**才把它放到桌面上; 单屏机器(绝大多数)结果与 Test-BwAspectFit 完全一致。
+# 注意只加在"上桌面"这一侧(选图 / 换图 / 兜底), 不动"入库"侧 —— 入库按主屏宽进,
+# 免得副屏比例怪一点就把整批候选全挡在库外(那正是 issue #1「库里有图却一张都不合闸」的老坑)。
+function Get-BwScreenAspects([double]$sar) {
+  $out = @()
+  try {
+    if (-not $global:BWScreenAspects) {
+      $list = @()
+      try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        foreach ($m in @([System.Windows.Forms.Screen]::AllScreens)) {
+          $b = $m.Bounds
+          if (($b.Width -gt 0) -and ($b.Height -gt 0)) { $list += ([double]$b.Width / [double]$b.Height) }
+        }
+      } catch { $list = @() }
+      if ($list.Count -eq 0) { $list = @($sar) }
+      $global:BWScreenAspects = $list
+    }
+    $out = @($global:BWScreenAspects)
+  } catch { $out = @() }
+  if ($out.Count -eq 0) { $out = @($sar) }
+  if ($sar -gt 0) { $out += [double]$sar }
+  $uniq = @()
+  foreach ($a in $out) {
+    if ($a -le 0) { continue }
+    $dup = $false
+    foreach ($x in $uniq) { if ([math]::Abs([double]$x - [double]$a) -lt 0.001) { $dup = $true } }
+    if (-not $dup) { $uniq += [double]$a }
+  }
+  if ($uniq.Count -eq 0) { $uniq = @(16.0 / 9.0) }
+  return $uniq
+}
+function Test-BwAspectFitMulti([double]$imgAr, [double]$sar) {
+  if (-not (Test-BwAspectFit $imgAr $sar)) { return $false }
+  foreach ($a in @(Get-BwScreenAspects $sar)) {
+    if (-not (Test-BwAspectFit $imgAr ([double]$a))) { return $false }
+  }
+  return $true
+}
+function Get-BwTrimRatioMulti([double]$imgAr, [double]$sar) {
+  $mx = Get-BwTrimRatio $imgAr $sar
+  foreach ($a in @(Get-BwScreenAspects $sar)) {
+    $t = Get-BwTrimRatio $imgAr ([double]$a)
+    if ($t -gt $mx) { $mx = $t }
+  }
+  return $mx
 }
 # 2026-11-16: 兜底口径用的「铺满要裁掉多少」。
 # 严格闸（Test-BwAspectFit）全灭时（怪比例屏、或库里只剩不合闸的图），
@@ -8265,7 +8468,7 @@ function Get-BwNextWall($s) {
           $gs = Get-BwScreenSize
           $sar = if ([int]$gs.H -gt 0) { [double]$gs.W / [double]$gs.H } else { 16.0 / 9.0 }
           $iar = [double]$gd.W / [double]$gd.H
-          if (-not (Test-BwAspectFit $iar $sar)) { continue }
+          if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
         }
         $s.queue = $q; return (Get-Item -LiteralPath $p)
       }
@@ -9865,6 +10068,9 @@ function Write-BwHeartbeat {
     # 源池状态进心跳: 翻日志就知道现在处于三种模式的哪一种(用户要求"别让人以为程序坏了")
     $poolLine = ''
     try { $poolLine = (Get-BwSourcePoolStatus $s).Line } catch { $poolLine = '' }
+    # 2026-12-15: 处于"暂停换图"状态时也进心跳 —— 翻日志一句话就能看出为什么这轮没换。
+    $pauseTxt = ''
+    try { $pz = Get-BwPauseState; if ($pz -and $pz.why) { $pauseTxt = ' / 暂停: ' + [string]$pz.why + '(不消耗库存)' } } catch { $pauseTxt = '' }
     # 2026-10-09: 两个新图源各有多少张也进心跳 —— 用户要求"翻日志能看出各源各有多少张"。
     # 关掉的源也照实报 0, 免得日志里时有时无、看不懂。
     $srcTxt = ''
@@ -9894,7 +10100,7 @@ function Write-BwHeartbeat {
     } catch { $nowTxt = '' }
     Log ('心跳: 聚焦库 ' + $lib + ' 张 / 必应库 ' + $b + ' 张' + $srcTxt + ' / 队列剩 ' + $q +
          ' 张 / 看过 ' + $hist + ' 条 / 累计换 ' + $s.shown + ' 次 / 上次 ' +
-         $s.last_swap + $nowTxt + ' / 下次 ' + $next + ' / 源池: ' + $poolLine)
+         $s.last_swap + $nowTxt + ' / 下次 ' + $next + $pauseTxt + ' / 源池: ' + $poolLine)
   } catch {}
 }
 
@@ -9923,7 +10129,7 @@ function Get-BwModePoolFiles([psobject]$c, [string]$mode) {
   return $out
 }
 
-function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [string]$cur, [string]$tag) {
+function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [string]$cur, [string]$tag, [switch]$OwnOnly) {
   # 本模式库全看过了：按「上次换上时间」从最早的一张轮回，仍然只在本模式库里挑。
   $allF = @(Get-BwModePoolFiles $c $mode)
   # 2026-12-03「越修越糟」：图池整理只留 12 张做断网轮换，池里就剩十来张在转，
@@ -9952,9 +10158,15 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     'commons' { $ownDirs = @((Get-BwSrcDir $c 'commons')) }
     'picsum'  { $ownDirs = @((Get-BwSrcDir $c 'picsum')) }
   }
-  foreach ($mo in @('focus', 'bing', 'commons', 'picsum')) {
-    if ($mo -eq $mode) { continue }
-    try { $allF += @(Get-BwModePoolFiles $c $mo) } catch { Log ('读其它库失败(跳过): ' + $mo + ' ' + $_.Exception.Message) 'WARN' }
+  # 2026-12-15 用户「切到聚焦模式后，都在去其它图源借图，而不是下载」：
+  # 跨库借图从「随时掺进来」改成**最后一道兜底** —— 先单独跑一遍只看本库(-OwnOnly)，
+  # 本库真的一张都挑不出来，才允许并别的库。以前在这里直接并库，靠"本库时间往前挪
+  # 30 分钟"当优先，别的库有更久没看的图就照样排前面，用户看到的就是"模式没切、图却是别的源的"。
+  if (-not $OwnOnly) {
+    foreach ($mo in @('focus', 'bing', 'commons', 'picsum')) {
+      if ($mo -eq $mode) { continue }
+      try { $allF += @(Get-BwModePoolFiles $c $mo) } catch { Log ('读其它库失败(跳过): ' + $mo + ' ' + $_.Exception.Message) 'WARN' }
+    }
   }
   if ($allF.Count -eq 0) { return $false }
   $hat = $null
@@ -9983,7 +10195,7 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
       $gd = $null
       try { $gd = Get-BwImageSize $p } catch {}
       if ($gd -and ([int]$gd.H -gt 0)) {
-        if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+        if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
       }
       if (Set-BwWall $p) {
         $s.last_wall = $p
@@ -10104,7 +10316,7 @@ function Invoke-BwOnTimeSwap {
         try { $gd = Get-BwImageSize $p } catch {}
         if ($gd -and ([int]$gd.H -gt 0)) {
           $iar = [double]$gd.W / [double]$gd.H
-          if (-not (Test-BwAspectFit $iar $sar)) { continue }
+          if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
         }
         $ok = Set-BwWall $p
         $s.last_wall = $p
@@ -10135,7 +10347,7 @@ function Invoke-BwOnTimeSwap {
           if ($used.ContainsKey((Get-BwNameKey $f.Name))) { continue }
           $gd = Get-BwImageSize $p
           if (-not $gd -or ([int]$gd.H -le 0)) { continue }
-          $tr = Get-BwTrimRatio ([double]$gd.W / [double]$gd.H) $sar
+          $tr = Get-BwTrimRatioMulti ([double]$gd.W / [double]$gd.H) $sar
           if (($tr -le 0.40) -and ($tr -lt $bestTrim)) {
             $bestTrim = $tr
             $best = [PSCustomObject]@{ File = $f; Path = $p }
@@ -10157,6 +10369,63 @@ function Invoke-BwOnTimeSwap {
         return $true
       }
     }
+    # 2026-12-15 用户「切到聚焦模式后，都在去其它图源借图，而不是下载」：
+    # 原来的顺序是「本地有图(哪怕全看过) → 当场轮回/借图 → return」，抓新图那段永远轮不到，
+    # 补货只是 return 前丢给后台的一次 Start-BwBackfill，常被守护的 175 秒超时打断。
+    # 结果聚焦库长期停在 26 张、桌面天天是借来的老图。这里把顺序改回他要的：
+    #   ① 先给本源一次快手机会（限时 18 秒、只抓 1 张，远小于守护超时）→ 抓到就用新图
+    #   ② 抓不到 → 只在本模式库里轮回
+    #   ③ 本模式库一张都挑不出来 → 才跨库借
+    # BW_LOCAL_ONLY=1（守护超时后的二次跑）整段跳过，保证那一趟一定不联网。
+    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1')) {
+      $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+      if ($preTag) {
+        $preDebounce = $false
+        try {
+          $preLt = $null
+          if ($mode -eq 'focus') { $preLt = Get-BwTime ([string](Get-BwFetchStats).last_try) }
+          else {
+            $preRec = Get-BwSrcRec (Get-BwSrcRecs) $mode
+            if ($preRec) { $preLt = Get-BwTime ([string]$preRec.last_try) }
+          }
+          if ($preLt -and (((Get-Date) - $preLt).TotalMinutes -lt 1)) { $preDebounce = $true }
+        } catch {}
+        if (-not $preDebounce) {
+          $preT0 = Get-Date
+          $global:BWHardDeadline = $preT0.AddSeconds(18)
+          $preGot = @()
+          try {
+            if ($mode -eq 'focus') { $preGot = @(Invoke-SpotlightFetch -count 1 -Quiet -ForceDue -MaxTries 1) }
+            else { $preGot = @(Invoke-BwSrcFetch -key $mode -count 1 -Quiet -Force -MaxTries 1 -MaxSeconds 18) }
+          } catch { Log ('准时换图: 先抓本源(' + $preTag + ')异常, 退回本地轮回: ' + $_.Exception.Message) 'WARN' }
+          $global:BWHardDeadline = $null
+          Log ('准时换图: 先抓本源(' + $preTag + ') -> 新增 ' + @($preGot).Count + ' 张，用时 ' + [int]((Get-Date) - $preT0).TotalSeconds + ' 秒')
+          foreach ($pre0 in @($preGot)) {
+            try {
+              $preP = [string]$pre0
+              if ((-not $preP) -or (-not (Test-Path -LiteralPath $preP))) { continue }
+              if (-not (Test-BwImageOk $preP)) { continue }
+              $preGd = $null
+              try { $preGd = Get-BwImageSize $preP } catch {}
+              if ($preGd -and ([int]$preGd.H -gt 0)) {
+                if (-not (Test-BwAspectFitMulti ([double]$preGd.W / [double]$preGd.H) $sar)) { continue }
+              }
+              if (Set-BwWall $preP) {
+                $s.last_wall = $preP
+                $s.shown = [int]$s.shown + 1
+                $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+                Add-BwHist $s ([System.IO.Path]::GetFileName($preP))
+                Add-BwSrcRot $preP
+                if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
+                Save-BwStateKeepFav $s
+                Log ('准时换图(先用刚抓到的新图, 模式 ' + $mode + ' 不变) -> ' + [System.IO.Path]::GetFileName($preP))
+                return $true
+              }
+            } catch {}
+          }
+        }
+      }
+    }
     # 2026-12-02 用户「该切换的时候，它不切换」：本模式库还有图（哪怕都看过了）时，
     # **当场先换**，联网抓新图交给后台补货，绝不再让桌面等一两分钟。
     # 2026-12-03 用户「175 秒超时到底是什么」：到点换图**一律本地优先**，不再看 BW_LOCAL_ONLY
@@ -10165,10 +10434,16 @@ function Invoke-BwOnTimeSwap {
     if ($mode -ne 'bing') {
       $modeFiles = @(Get-BwModePoolFiles $c $mode)
       if ($modeFiles.Count -gt 0) {
-        if (Invoke-BwRecycleSwap $s $c $mode $sar $cur $tag) {
+        # 2026-12-15: 先只在本模式库里轮回（-OwnOnly），挑不出来才允许跨库借。
+        if (Invoke-BwRecycleSwap $s $c $mode $sar $cur $tag -OwnOnly) {
           try { Start-BwBackfill 4 -Mode $mode -ForceDue } catch {}
           return $true
         }
+      }
+      # 本模式库一张都挑不出来（含"已看过"也不可用），才跨库借最久没换的一张。
+      if (Invoke-BwRecycleSwap $s $c $mode $sar $cur $tag) {
+        try { Start-BwBackfill 4 -Mode $mode -ForceDue } catch {}
+        return $true
       }
     }
     # 2026-11-29 用户要求「四个模式虽然互通，但切到独立模式后先执行本模式的操作，
@@ -10243,7 +10518,7 @@ function Invoke-BwOnTimeSwap {
           try { $gd = Get-BwImageSize $p } catch {}
           if ($gd -and ([int]$gd.H -gt 0)) {
             $iar = [double]$gd.W / [double]$gd.H
-            if (-not (Test-BwAspectFit $iar $sar)) { continue }
+            if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
           }
           if (Set-BwWall $p) {
             $s.last_wall = $p
@@ -10298,7 +10573,7 @@ function Invoke-BwOnTimeSwap {
           $gd = $null
           try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
           if (-not $gd -or ([int]$gd.H -le 0)) { continue }
-          if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
           if (Set-BwWall $p) {
             $s.last_wall = $p
             $s.shown = [int]$s.shown + 1
@@ -10364,7 +10639,7 @@ function Invoke-BwOnTimeSwap {
           $gd = $null
           try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
           if (-not $gd -or ([int]$gd.H -le 0)) { continue }
-          if (-not (Test-BwAspectFit ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
           if (Set-BwWall $p) {
             $s.last_wall = $p
             $s.shown = [int]$s.shown + 1
@@ -10485,6 +10760,17 @@ function Invoke-BwCycle {
       }
     }
 
+    # 2026-12-15: 到点但**全屏程序在前台 / 笔记本用电池**时也不换 —— 与"人不在"同一条口径:
+    # 换了看不见、白耗库存; $due 不落盘、last_swap 不动, 退出全屏 / 插回电源第一轮立刻补换。
+    # 原因写进 pause.json, 心跳与面板都读它(用户不用翻日志猜"为什么今天没换")。
+    $paused = $userAway
+    $pauseWhy = ''
+    if ($due) {
+      $pauseWhy = Get-BwPauseReason $c
+      if ($pauseWhy) { $due = $false; $paused = $true }
+    }
+    Set-BwPauseState $pauseWhy
+
     # ---- 补漏: 错过日子的必应壁纸 (只下载, 不切壁纸) ----
     Invoke-BwBackfill $s
 
@@ -10495,7 +10781,7 @@ function Invoke-BwCycle {
     # 否则"独立循环"每天都会被一张必应图打断(用户要求每个源自己轮自己的)。
     # 补漏 Invoke-BwBackfill 照旧跑 —— 它只下载入库, 不切桌面。
     $cycMode = Get-BwMode
-    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($s.last_bing_date -ne $today) -and (-not $userAway)) {
+    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
       $meta = $null
       for ($i = 1; $i -le 4; $i++) {
         $meta = Get-BwMeta 0
@@ -11202,8 +11488,8 @@ $global:BwPanelHtml = @'
             <div class="muted xs" id="heroCredit" style="display:none;padding:0 var(--sp-4) var(--sp-3);line-height:1.6;white-space:normal;overflow-wrap:anywhere"></div>
             <div class="monrow">
               <span class="muted xs lbl">显示器</span>
-              <span class="chip on" id="chipScreen" title="多屏支持暂不做">主屏 —</span>
-              <span class="muted xs" title="多屏支持暂不做">多屏待做</span>
+              <span class="chip on" id="chipScreen" title="主屏分辨率">主屏 —</span>
+              <span class="muted xs" id="chipScreenMore" title="每块显示器都会报出来；选图时每块屏都要合闸，只收裁得不多的">单屏</span>
             </div>
           </div>
 
@@ -11456,6 +11742,14 @@ $global:BwPanelHtml = @'
             <div class="ctl"><button class="sw" id="swFit" aria-label="小图不放大"></button></div>
           </div>
           <div class="set">
+            <div class="txt"><b>全屏时不换图</b><span>玩游戏 / 看全屏视频 / 投屏在前台时先不动；退出后第一轮立刻补换，不扣库存</span></div>
+            <div class="ctl"><button class="sw" id="swPauseFull" aria-label="全屏时不换图"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>用电池时不换图</b><span>笔记本拔了电源先不动；插回电源第一轮立刻补换，不扣库存</span></div>
+            <div class="ctl"><button class="sw" id="swPauseBatt" aria-label="用电池时不换图"></button></div>
+          </div>
+          <div class="set">
             <div class="txt"><b>桌面快捷方式</b><span id="deskHint">关掉会删掉那个图标</span></div>
             <div class="ctl"><button class="sw" id="swDesk" aria-label="桌面快捷方式"></button></div>
           </div>
@@ -11468,8 +11762,8 @@ $global:BwPanelHtml = @'
             <div class="ctl"><span class="chip" id="btnMoveBase">换位置…</span></div>
           </div>
           <div class="set">
-            <div class="txt"><b>显示器</b><span>本轮只按主屏来；多屏支持暂不做</span></div>
-            <div class="ctl"><span class="chip" id="chipScreen2" title="多屏支持暂不做">主屏 —</span></div>
+            <div class="txt"><b>显示器</b><span>选图时每块屏都要合闸，只收裁得不多、铺上去不糊的图</span></div>
+            <div class="ctl"><span class="chip" id="chipScreen2" title="主屏分辨率">主屏 —</span></div>
           </div>
           <!-- 2026-10-25（用户："日志框再往下拉"）：日志能显示几行，取决于左边「桌面」卡多高
                （等高网格）。而「上次换上 / 累计换到桌面」这两个数本来就有、以前哪都没露过
@@ -12306,11 +12600,22 @@ function render(s){
     $("btnOpenImg").style.display = "none";
   }
 
-  /* 显示器: 只显示主屏(多屏本轮不做) */
+  /* 显示器: 2026-12-15 起把每块屏都报出来; 选图按每块屏的宽高比合闸, 不再只认主屏 */
   var scr = s.screen || {};
+  var scrList = s.screens || [];
   var scrTxt = (scr.w && scr.h) ? ("主屏 " + scr.w + "×" + scr.h) : "主屏";
+  if (scrList.length > 1) { scrTxt = scrList.length + " 屏 · " + scrTxt; }
   setText("chipScreen", scrTxt);
   setText("chipScreen2", scrTxt);
+  var scrMore = "单屏";
+  if (scrList.length > 1) {
+    var scrTail = [];
+    for (var _si = 0; _si < scrList.length; _si++) {
+      if (scrList[_si] && !scrList[_si].primary) { scrTail.push(scrList[_si].w + "×" + scrList[_si].h); }
+    }
+    scrMore = scrTail.length ? ("另有 " + scrTail.join(" / ")) : "多屏";
+  }
+  setText("chipScreenMore", scrMore);
   /* 上次换上 / 累计换到桌面：这两个数一直在 state 里，只是以前哪都没露 */
   setText("lastSwapLine", st.lastSwap ? String(st.lastSwap).slice(0, 19) : "还没换过");
   setText("shownNum", (st.shown == null ? "—" : st.shown + " 次"));
@@ -12351,6 +12656,11 @@ function render(s){
   var hint = isBing
     ? "必应模式：每天一张（" + fmtCycle(cycMin) + "）；倒计时由后台按当日图换上时刻给出，切回聚焦模式会还原原来的间隔"
     : "每 " + fmtCycle(cycMin) + " 换一张 · 点一下直接切；滑块到 4 小时，更长用上面的档位";
+  /* 2026-12-15: 全屏程序在前台 / 用电池时后台会按着不换, 这里必须说清,
+     否则用户看到倒计时归零却不动, 只会以为"又坏了"。 */
+  if (s.pause && s.pause.why) {
+    hint = "暂缓换图：" + s.pause.why + "（不扣库存，退出后第一轮立刻补换）· " + hint;
+  }
   setText("cycHint", hint);
   setText("setCycHint", isBing ? "必应模式：明天第一次开机换当天的新图" : "每多少分钟自动换一张");
   /* 2026-11-05 用户定死: 「图库显示的张数应该在哪个模式就显示哪个模式的图片数量」。
@@ -12368,6 +12678,9 @@ function render(s){
   $("swAuto").className = "sw" + (cfg.auto_fetch === false ? "" : " on");
   $("swFav").className = "sw" + (cfg.fav_only ? " on" : "");
   $("swFit").className = "sw" + (cfg.art_fit_mode === "off" ? "" : " on");
+  /* 2026-12-15: 这两个开关默认开, 只有明确写 off 才算关 */
+  if ($("swPauseFull")) { $("swPauseFull").className = "sw" + (cfg.pause_fullscreen === "off" ? "" : " on"); }
+  if ($("swPauseBatt")) { $("swPauseBatt").className = "sw" + (cfg.pause_battery === "off" ? "" : " on"); }
   var dkOn = cfg.desktop_shortcut !== "off";
   var dk = s.desktop || {};
   $("swDesk").className = "sw" + (dkOn ? " on" : "");
@@ -12941,6 +13254,9 @@ function bindSw(id, key, getVal){
 bindSw("swAuto", "auto_fetch", function(){ return S && S.cfg && S.cfg.auto_fetch === false ? "true" : "false"; });
 bindSw("swFav", "fav_only", function(){ return S && S.cfg && S.cfg.fav_only ? "false" : "true"; });
 bindSw("swFit", "art_fit_mode", function(){ return S && S.cfg && S.cfg.art_fit_mode === "off" ? "on" : "off"; });
+/* 2026-12-15: 全屏 / 电池两条省资源开关, 与上面的写法一致: 当前不是 off 就写成 off */
+bindSw("swPauseFull", "pause_fullscreen", function(){ return S && S.cfg && S.cfg.pause_fullscreen === "off" ? "on" : "off"; });
+bindSw("swPauseBatt", "pause_battery", function(){ return S && S.cfg && S.cfg.pause_battery === "off" ? "on" : "off"; });
 
 /* 桌面快捷方式: 真建 / 真删, 所以关之前问一句 */
 $("swDesk").addEventListener("click", function(){
@@ -15156,7 +15472,8 @@ function Get-BwPanelState {
   # 面板只读这几项; 原样回传的话会把路径、上限之类一次性全抖出去, 没必要。
   $cfg = [ordered]@{}
   foreach ($k in @('cycle_minutes','resolution_mode','wallpaper_style','auto_fetch','fav_only',
-                   'art_fit_mode','desktop_shortcut','lib_cap','bing_cap','spotlight_per_cycle',
+                   'art_fit_mode','desktop_shortcut','pause_fullscreen','pause_battery',
+                   'lib_cap','bing_cap','spotlight_per_cycle',
                    'fetch_round_cap','fetch_day_cap','recycle_min_days','src_timeout_sec','bing_only',
                    'wallpaper_mode','local_src_dir')) {
     $v = $null
@@ -15340,9 +15657,24 @@ function Get-BwPanelState {
     }
     if ($aswLine) { if ($poolLine) { $poolLine = $aswLine + '（' + $poolLine + '）' } else { $poolLine = $aswLine } }
   } catch {}
-  # 2026-10-24: 面板上的「显示器」只显示主屏(多屏这一步不做), 分辨率当场量一次
+  # 2026-10-24: 面板上的「显示器」原来只显示主屏, 分辨率当场量一次
   $scrW = 0; $scrH = 0
   try { $scr = Get-BwScreenSize; $scrW = [int]$scr.W; $scrH = [int]$scr.H } catch { $scrW = 0; $scrH = 0 }
+  # 2026-12-15 多屏: 把每块屏都报给面板(以前只报主屏, 界面上写「多屏支持暂不做」)。
+  # 换图选图这一侧已经按每块屏都合闸来挑图(见 Test-BwAspectFitMulti), 面板得如实说清是几块屏。
+  $screenList = @()
+  try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    foreach ($sm in @([System.Windows.Forms.Screen]::AllScreens)) {
+      $sb = $sm.Bounds
+      if (($sb.Width -gt 0) -and ($sb.Height -gt 0)) {
+        $screenList += ([ordered]@{ w = [int]$sb.Width; h = [int]$sb.Height; primary = [bool]$sm.Primary })
+      }
+    }
+  } catch { $screenList = @() }
+  # 2026-12-15: 现在有没有因为「全屏程序在前台 / 用电池」而暂停换图, 面板照实说。
+  $pauseOb = $null
+  try { $pzS = Get-BwPauseState; if ($pzS -and $pzS.why) { $pauseOb = [ordered]@{ why = [string]$pzS.why; at = [string]$pzS.at } } } catch { $pauseOb = $null }
   # 本地文件夹图源(没设置就是空目录 + 0 张)
   $localDir = ''; $localCount = 0
   try { $localDir = Get-BwLocalDir $c; if ($idx) { $localCount = [int]$idx['Local'] } elseif ($localDir) { $localCount = @(Get-BwLocalFiles $c).Count } } catch { $localDir = ''; $localCount = 0 }
@@ -15465,6 +15797,8 @@ function Get-BwPanelState {
     img         = [ordered]@{ w = $wallW; h = $wallH }
     autoSwitch  = $autoSw
     screen      = [ordered]@{ w = $scrW; h = $scrH }
+    screens     = $screenList
+    pause       = $pauseOb
     local       = [ordered]@{ dir = $localDir; count = $localCount }
     auto        = [ordered]@{ startup = $autoOn; daemon = $daemonOn; dlTotal = $dlTotal; strangers = $strangers }
     desktop     = [ordered]@{ on = $deskOn; exists = $deskExists; path = $deskPath }
@@ -15563,7 +15897,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
     $v = ([string]$value).Trim().ToLower()
     if (@('fill','fit','stretch','center','tile','span','keep','auto') -notcontains $v) { throw ('填充方式不支持: ' + $v) }
     $c | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
-  } elseif ($key -eq 'art_fit_mode' -or $key -eq 'desktop_shortcut') {
+  } elseif ($key -eq 'art_fit_mode' -or $key -eq 'desktop_shortcut' -or $key -eq 'pause_fullscreen' -or $key -eq 'pause_battery') {
     $v = ([string]$value).Trim().ToLower()
     if (@('on','off') -notcontains $v) { throw ('这个开关只接受 on / off: ' + $v) }
     $c | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
