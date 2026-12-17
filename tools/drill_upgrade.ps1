@@ -12,10 +12,42 @@ Import-Module Microsoft.PowerShell.Management -ErrorAction SilentlyContinue
 $git = 'git'
 $node = 'python'
 
-$root = Join-Path $env:TEMP ('mwa_drill_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# 2026-12-17: 原来直接用 $env:TEMP。在受限令牌的环境里（豆包沙箱之类）TEMP 指向不可写位置，
+# 下一行 New-Item 当场 UnauthorizedAccessException，整条演练被误判成红项、发版被拦。
+# 改成先探一个真能建的目录：BW_TEST_TMP -> TEMP -> 仓库所在盘的 tmp 约定目录。
+function Get-WritableTemp {
+  $cands = New-Object System.Collections.ArrayList
+  if ($env:BW_TEST_TMP) { [void]$cands.Add($env:BW_TEST_TMP) }
+  if ($env:TEMP) { [void]$cands.Add($env:TEMP) }
+  try {
+    $rd = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Repo).Path)
+    foreach ($sub in @('AgentWorkspace\tmp', 'Harness\tmp', 'tmp')) { [void]$cands.Add((Join-Path $rd $sub)) }
+  } catch { }
+  foreach ($c in $cands) {
+    if (-not $c) { continue }
+    try {
+      if (-not (Test-Path -LiteralPath $c)) { New-Item -ItemType Directory -Force -Path $c | Out-Null }
+      $probe = Join-Path $c ('.wprobe_' + [guid]::NewGuid().ToString('N').Substring(0, 6))
+      New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null
+      Remove-Item -LiteralPath $probe -Force -Recurse -ErrorAction SilentlyContinue
+      return $c
+    } catch { continue }
+  }
+  return $env:TEMP
+}
+
+$tempRoot = Get-WritableTemp
+$root = Join-Path $tempRoot ('mwa_drill_' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $old = Join-Path $root 'client'
 $web = Join-Path $root 'web'
 New-Item -ItemType Directory -Force -Path $old, $web, (Join-Path $old 'bing'), (Join-Path $old '聚焦') | Out-Null
+
+# 2026-12-17: 老客户端验签时会把 version.json 落到 TEMP 再交给主程序（core.ps1 的 Invoke-BwScriptUpdate），
+# TEMP 不可写就会报「验签未通过」并拒绝升级 —— 那是环境问题却被算成产品问题。
+# 演练里把这一整个进程树的 TEMP/TMP 收敛到本次临时目录，模拟真实机器的可写 TEMP。
+$env:TEMP = Join-Path $root 'temp'
+$env:TMP = $env:TEMP
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 
 function SayOk($m) { Write-Host "  [PASS] $m" }
 function SayBad($m) { Write-Host "  [FAIL] $m" }
