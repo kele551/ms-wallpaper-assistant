@@ -736,6 +736,16 @@ if (-not $c.PSObject.Properties['art_fit_mode']) { Add-Member -InputObject $c No
   # 想关: 面板「设置 → 换图」里两个开关关掉, 或手改 config.json 写 off / false / 0 / 关。
   if (-not $c.PSObject.Properties['pause_fullscreen']) { Add-Member -InputObject $c NoteProperty pause_fullscreen 'on' -Force }
   if (-not $c.PSObject.Properties['pause_battery'])    { Add-Member -InputObject $c NoteProperty pause_battery 'on' -Force }
+  # 2026-12-18 (GitHub #10 用户诉求「收藏 + 新增图里随意轮」): 轮换口径。
+  #   $false = 老行为: 当前模式那个库优先, 用尽才串别的库(收藏库和必应库基本不混);
+  #   $true  = 跨库打散: 当前模式的库 + 所有启用图源的库 + 收藏 + 必应存档合成一个池,
+  #            随机打散后排队, 不设"本库优先"。
+  # 默认关 —— 一天换一次的人多半还是想要顺序, 想随机的自己去面板打开。
+  if (-not $c.PSObject.Properties['mix_pool']) { Add-Member -InputObject $c NoteProperty mix_pool $false -Force }
+  # 2026-12-18 (GitHub #11 「图太小、想一行三张」): 图库密度。
+  #   standard = 现状(每格 >=152px, 屏越宽一行越多); large = 大图(每格 >=300px, 1080p 一行 3~4 张,
+  #   缩略图上的三个按钮常显不用悬停)。只影响面板怎么画, 不碰换图/抓取/裁剪任何逻辑。
+  if (-not $c.PSObject.Properties['gallery_density']) { Add-Member -InputObject $c NoteProperty gallery_density 'standard' -Force }
   # 本地文件夹图源(2026-10-24 UI 整改新增): 一个目录路径。空串 = 不用这个图源。
   # 老配置里没有这个字段 = 空串 = 行为与以前完全一样(不扫目录、不进队列、不删用户文件)。
   if (-not $c.PSObject.Properties['local_src_dir']) { Add-Member -InputObject $c NoteProperty local_src_dir '' -Force }
@@ -7771,6 +7781,23 @@ function Get-BwFreshQueue($s) {
     # 2026-10-09: 轮换图池 = 聚焦库 + 开着的其它图源库 —— 新源的图与聚焦图
     # **同一个队列**轮换(用户要求"参与正常轮换")。队列里只存文件名, 取图时各个库挨个找。
     foreach ($f in @(Get-BwRotPool)) { $names += [string]$f.Name }
+    # 2026-12-18 (GitHub #10 「收藏 + 新增图里随意轮」): 「跨库打散」开关。
+    # 默认关 = 老口径(当前模式的库优先, 用尽才串别的库); 打开 = 把当前模式的库 +
+    # 所有启用图源的库 + 收藏 + 必应存档合成一个池, 下面再随机打散排队。
+    # 只在这一层做并集: 取图 / 落盘 / 裁剪 / 回收全都按文件名处理, 一个字都不用动。
+    if ([bool]$c.mix_pool) {
+      try {
+        foreach ($f in @(Get-BwFavFiles $s)) { $names += [string]$f.Name }
+        foreach ($f in @(Get-BwBingAll)) { $names += [string]$f.Name }
+        foreach ($sdef in @(Get-BwSourceDefs)) {
+          if (-not (Get-BwSrcEnabled $c $sdef.Key)) { continue }
+          $md = Get-BwSrcDir $c $sdef.Key
+          if (-not $md) { continue }
+          foreach ($f in @(Get-BwSrcFiles $md)) { $names += [string]$f.Name }
+        }
+        $names = @($names | Where-Object { $_ } | Select-Object -Unique)
+      } catch { Log ('跨库打散: 并集出错(本轮按原池走): ' + $_.Exception.Message) 'WARN' }
+    }
   }
   if ($names.Count -eq 0) { return @() }
   $allNames = @($names)
@@ -7794,6 +7821,12 @@ function Get-BwFreshQueue($s) {
       return @()
     }
     Log ('重洗队列(不重复): 库里 ' + $names.Count + ' 张, 只排没用过的 ' + $strictFresh.Count + ' 张')
+    if ([bool]$c.mix_pool) {
+      # 跨库打散: 不按"哪个库先下完谁优先", 全部混在一起随机排 —— 收藏 + 新图真正随手轮。
+      $shuf = @($strictFresh | Sort-Object { Get-Random })
+      Log ('跨库打散: 本轮按随机顺序排队 ' + $shuf.Count + ' 张')
+      return $shuf
+    }
     return @(Get-BwOldestFirst $s $strictFresh (Get-Date))
   }
   # ===== 以下为历史实现, 严格不重复模式下不再执行 =====
@@ -11257,6 +11290,11 @@ $global:BwPanelHtml = @'
      和下方图库 .gallery 的格子同一量级，按钮排得下、文字比例也就顺了。 */
   .thumbs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2)}
   .gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:var(--sp-2)}
+/* 2026-12-18 (GitHub #11 「图太小、想一行三张」): 图库密度两档。
+   standard 就是上面这条(152px 自适应, 屏越宽一行越多 —— 正是"收藏前看不清"的来源);
+   large 一行 3~4 张, 格子宽了按钮排得下, 顺便让三个按钮常显, 看中就点、不用再点开原图。 */
+.gallery.large{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}
+.gallery.large .tile-acts{opacity:1;transform:none}
   .tile{position:relative;margin:0;aspect-ratio:16/10;border-radius:var(--r-btn);overflow:hidden;
         border:1px solid var(--line);background:var(--bg-1);cursor:default;padding:0;
         transition:border-color 300ms cubic-bezier(0.22,1,0.36,1),transform 300ms cubic-bezier(0.22,1,0.36,1)}
@@ -11595,6 +11633,17 @@ $global:BwPanelHtml = @'
           <div class="set">
             <div class="txt"><b>只在收藏里轮换</b><span>只挑你收藏过的图来换</span></div>
             <div class="ctl"><button class="sw" id="swFav" aria-label="只在收藏里轮换"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>跨库打散轮换</b><span>关 = 本库用尽才串别的库；开 = 收藏、必应、各图源混在一起随机</span></div>
+            <div class="ctl"><button class="sw" id="swMix" aria-label="跨库打散轮换"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>图库密度</b><span>大图一行三到四张，缩略图按钮常显</span></div>
+            <div class="ctl">
+              <span class="chip" id="denStd" data-den="standard" title="每格 152px，屏越宽一行越多（现状）">标准</span>
+              <span class="chip" id="denLarge" data-den="large" title="每格 300px，1080p 一行 3～4 张">大图</span>
+            </div>
           </div>
           <div class="set col">
             <div class="txt"><b>更换模式</b><span id="modeHint">—</span></div>
@@ -12677,6 +12726,13 @@ function render(s){
   /* 开关类 */
   $("swAuto").className = "sw" + (cfg.auto_fetch === false ? "" : " on");
   $("swFav").className = "sw" + (cfg.fav_only ? " on" : "");
+  /* 2026-12-18 (GitHub #10 / #11): 跨库打散开关 + 图库密度档位 */
+  if ($("swMix")) { $("swMix").className = "sw" + (cfg.mix_pool ? " on" : ""); }
+  applyDensity(cfg.gallery_density);
+  ["standard", "large"].forEach(function (d) {
+    var el = $("den" + (d === "large" ? "Large" : "Std"));
+    if (el) el.classList.toggle("on", (cfg.gallery_density || "standard") === d);
+  });
   $("swFit").className = "sw" + (cfg.art_fit_mode === "off" ? "" : " on");
   /* 2026-12-15: 这两个开关默认开, 只有明确写 off 才算关 */
   if ($("swPauseFull")) { $("swPauseFull").className = "sw" + (cfg.pause_fullscreen === "off" ? "" : " on"); }
@@ -13253,6 +13309,8 @@ function bindSw(id, key, getVal){
 }
 bindSw("swAuto", "auto_fetch", function(){ return S && S.cfg && S.cfg.auto_fetch === false ? "true" : "false"; });
 bindSw("swFav", "fav_only", function(){ return S && S.cfg && S.cfg.fav_only ? "false" : "true"; });
+/* 2026-12-18: 跨库打散(收藏 + 必应 + 各图源混着随机轮), 当前是关就写成开, 反之写关 */
+bindSw("swMix", "mix_pool", function(){ return S && S.cfg && S.cfg.mix_pool ? "false" : "true"; });
 bindSw("swFit", "art_fit_mode", function(){ return S && S.cfg && S.cfg.art_fit_mode === "off" ? "on" : "off"; });
 /* 2026-12-15: 全屏 / 电池两条省资源开关, 与上面的写法一致: 当前不是 off 就写成 off */
 bindSw("swPauseFull", "pause_fullscreen", function(){ return S && S.cfg && S.cfg.pause_fullscreen === "off" ? "on" : "off"; });
@@ -13372,6 +13430,28 @@ function setMode(m){
   var el = $("mode" + m.charAt(0).toUpperCase() + m.slice(1));
   if (el) el.addEventListener("click", function(){ setMode(m); });
 });
+
+/* 2026-12-18 (GitHub #11): 图库密度。只切 #lib 上的 class —— 不动数据、不重拉列表、不碰换图。 */
+function applyDensity(v){
+  var box = $("lib");
+  if (!box) return;
+  box.classList.toggle("large", ("" + (v || "standard")).toLowerCase() === "large");
+}
+function setDensity(d){
+  run(function(){
+    return api("set", { key: "gallery_density", value: d }).then(function(){
+      if (S && S.cfg) S.cfg.gallery_density = d;
+      applyDensity(d);
+      ["standard","large"].forEach(function(x){
+        var el = $("den" + (x === "large" ? "Large" : "Std"));
+        if (el) el.classList.toggle("on", x === d);
+      });
+      toast(d === "large" ? "图库换成大图，一行三四张" : "图库换回标准密度");
+    });
+  });
+}
+$("denStd").addEventListener("click", function(){ setDensity("standard"); });
+$("denLarge").addEventListener("click", function(){ setDensity("large"); });
 
 /* 补货 / 补齐 / 重置 / 换位置 */
 function startJob(name, arg, tip){
@@ -15475,7 +15555,7 @@ function Get-BwPanelState {
                    'art_fit_mode','desktop_shortcut','pause_fullscreen','pause_battery',
                    'lib_cap','bing_cap','spotlight_per_cycle',
                    'fetch_round_cap','fetch_day_cap','recycle_min_days','src_timeout_sec','bing_only',
-                   'wallpaper_mode','local_src_dir')) {
+                   'wallpaper_mode','local_src_dir','mix_pool','gallery_density')) {
     $v = $null
     try { if ($c.PSObject.Properties[$k]) { $v = $c.PSObject.Properties[$k].Value } } catch {}
     $cfg[$k] = $v
@@ -15872,7 +15952,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
         Log ('面板: 你手动切到 ' + $v2 + ' 模式, 已取消"自动换源明天回原模式"，按你的意愿走')
       }
     } catch {}
-  } elseif ($key -eq 'auto_fetch' -or $key -eq 'fav_only' -or $key -eq 'bing_only') {
+  } elseif ($key -eq 'auto_fetch' -or $key -eq 'fav_only' -or $key -eq 'bing_only' -or $key -eq 'mix_pool') {
     # 注意: [bool]"false" 在 PowerShell 里是 $true(非空字符串), 直接转会把开关"关不掉"。
     # 面板传来的都是字符串, 必须按白名单判。
     $b = $false
@@ -15889,6 +15969,12 @@ function Invoke-BwPanelSet([string]$key, $value) {
         if ($b) { 'bing' } else { 'focus' }
       ) -Force
     }
+  } elseif ($key -eq 'gallery_density') {
+    # 2026-12-18 (GitHub #11 「图太小」): 图库密度两档, 只认死名单, 别的写法一律拒绝。
+    # 这是纯界面偏好 —— 改了立刻影响面板怎么画, 不影响任何换图/下载/裁剪逻辑。
+    $v = ([string]$value).Trim().ToLower()
+    if (@('standard','large') -notcontains $v) { throw ('图库密度只接受 standard / large: ' + $v) }
+    $c | Add-Member -NotePropertyName $key -NotePropertyValue $v -Force
   } elseif ($key -eq 'resolution_mode') {
     $v = ([string]$value).Trim().ToLower()
     if (@('auto','uhd') -notcontains $v) { throw ('画质档不支持: ' + $v) }
