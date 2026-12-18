@@ -3999,6 +3999,31 @@ function Get-BwHonorQueries {
     #   Wiki Loves Earth winners / of places in Asia —— 这几个根分类都不存在。
     '精选风景'      = 'deepcategory:"Featured pictures of landscapes"'
     '优质风景'      = 'deepcategory:"Quality images of landscapes"'
+    # 2026-12-18 晚 用户「维基要选认可度高的图片 / Picsum 同样是认可度要高的图片」:
+    # 下面这批**全部是 Commons 社群评审过的池子**, 一个普通上传都不进 ——
+    #   Featured pictures  = 每天只在全站挑出几张的"精选图片", 认可度最高;
+    #   Quality images     = 社群逐张评审通过的"优质图片", 构图/光线/分辨率都有门槛;
+    #   Winners / Finalists = Wiki Loves Earth / Monuments 获奖与决赛(原有别名)。
+    # 风景子类按主题拆开, 轮换时能换到不同地貌, 不再全挤在 landscapes 一个大池里。
+    # 括号里是 2026-12-18 实测的分类自身文件数(deepcategory 会再递归子类, 实际命中更多)。
+    '精选山脉'      = 'deepcategory:"Featured pictures of mountains"'      # 177
+    '精选湖泊'      = 'deepcategory:"Featured pictures of lakes"'         # 152
+    '精选日落'      = 'deepcategory:"Featured pictures of sunsets"'       # 130
+    '精选日出'      = 'deepcategory:"Featured pictures of sunrises"'      # 100
+    '精选海岸'      = 'deepcategory:"Featured pictures of coasts"'        # 52
+    '精选森林'      = 'deepcategory:"Featured pictures of forests"'       # 66
+    '优质山脉'      = 'deepcategory:"Quality images of mountains"'        # 226
+    '优质湖泊'      = 'deepcategory:"Quality images of lakes"'            # 356
+    '优质日落'      = 'deepcategory:"Quality images of sunsets"'          # 505
+    '优质山谷'      = 'deepcategory:"Quality images of valleys"'          # 572
+    '优质瀑布'      = 'deepcategory:"Quality images of waterfalls"'       # 192
+    '优质海岸'      = 'deepcategory:"Quality images of coasts"'           # 131
+    '优质海滩'      = 'deepcategory:"Quality images of beaches"'          # 201
+    '优质雪景'      = 'deepcategory:"Quality images of snow"'             # 1288
+    # 人文/城市这条线给「随拍」: 同样是评审过的建筑与桥, 不掺随手拍。
+    '优质楼宇'      = 'deepcategory:"Quality images of buildings"'        # 686
+    '优质城堡'      = 'deepcategory:"Quality images of castles"'          # 253
+    '精选桥梁'      = 'deepcategory:"Featured pictures of bridges"'       # 157
   }
 }
 function Get-BwHonorQuery([string]$kw) {
@@ -4017,8 +4042,10 @@ function Get-BwHonorAliases([psobject]$c, [string]$key) {
     $s = ([string]$v).Trim().ToLower()
     if (@('off','false','0','no','关') -contains $s) { return @() }
   }
-  if ([string]$key -eq 'commons') { return @('精选风景','优质风景','精选自然','WLE获奖','年度图片','WLE德国获奖','WLE决赛') }
-  if ([string]$key -eq 'picsum')  { return @('精选建筑','WLM德国获奖','年度图片','WLM2013获奖','WLM2014获奖','WLM2015获奖','WLM2016获奖','WLM俄罗斯获奖') }
+  # 2026-12-18 晚 用户「维基要选认可度高的图片」: 别名池按认可度排满(上限 24 条, 见 Get-BwSrcKeywords),
+  # 只留 6 条普通关键词兜底 —— 宁可池子小, 也不让随手拍混进来。
+  if ([string]$key -eq 'commons') { return @('精选风景','精选山脉','精选湖泊','精选日落','精选海岸','精选森林','优质风景','优质山脉','优质湖泊','优质日落','优质山谷','优质瀑布','优质海岸','优质雪景','精选自然','WLE获奖','年度图片','WLE德国获奖') }
+  if ([string]$key -eq 'picsum')  { return @('精选建筑','优质楼宇','优质城堡','精选桥梁','WLM德国获奖','年度图片','WLM2013获奖','WLM2014获奖','WLM2015获奖','WLM2016获奖','WLM俄罗斯获奖') }
   return @()
 }
 # 荣誉标识只认**图片自己 Categories 里的真实分类名**, 绝不因为"这次是从荣誉检索式
