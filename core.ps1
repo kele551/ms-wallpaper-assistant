@@ -5010,20 +5010,31 @@ function Test-BwNameTriad([string]$name, [string]$countryZh, [string]$geo) {
     }
   }
   if (-not $country) { return $false }
+  # 2026-12-18: 名字里的国家必须跟 GPS 反查的国家一致。实测「Town hall, Christchurch City,
+  # New Zealand」的文字解析把新西兰认成德国, 名字「德国的市政厅」靠"德国"自己也能过闸,
+  # 于是错国家的图照样落盘。坐标说哪儿就是哪儿, 对不上就退回候选池。
+  $gcChk = ''
+  try { $gcChk = [string](Get-BwGeoCountry $geo) } catch {}
+  if ($gcChk -and ($country -ne $gcChk)) { return $false }
   if (-not (Test-BwZhNameBody $t $country)) { return $false }
   if (-not (Test-BwZhNameFluent $t $country @())) { return $false }
   # ② 地理：国名之后那一截必须是具体地点，不许一开口就是泛主体。
   $rest = [regex]::Replace($t.Substring($country.Length), '^的', '')
   if (-not $rest) { return $false }
   $city = Get-BwGeoCity $geo
+  # 2026-12-18: 只有「城市级」的中文地名才强制「名字里必须带上」。两条例外:
+  #   ① 拉丁地名(Mallnitz / Curry Village)写不进中文名, 强制等于锁死闸门;
+  #   ② 州/省/县这类大区名(加利福尼亚州、克恩顿州)比作品名里的具体地点粗,
+  #      强制它反而把「美国优胜美地的冰川浮冰」硬改成啰嗦长名。
+  $cityZhOnly = [bool]($city -and ($city -match '^[\u4e00-\u9fa5]{2,6}$') -and
+                        ($city -notmatch '(州|省|县|郡|地区|大区|自治区)$'))
   $geoOk = [bool]($city -and $city.Length -ge 2 -and
                   ($t.IndexOf($city, [StringComparison]::Ordinal) -ge 0))
   if (-not $geoOk) {
     # 2026-11-12 用户「不要每张让我指正」: 页面明写出了具体地点(国家·城市), 名字却没带上,
     # 就是吞掉地名——这是「俄罗斯的火山熔岩」「瑞典绿色的兴奋」的共同病灶。
-    # 原来只挡「泛词开头」, 艺术化作品名直译(绿色的兴奋)会被主体兜底放过。
-    # 现在只要有明确 city 就必须出现, 不再靠主体词蒙混; 交给入库闸的重算线用词典补回地名。
-    if ($city -and $city.Length -ge 2) { return $false }
+    # 现在只对中文地名保留这条硬要求; 拉丁地名不强制(见上), 但仍不许拿泛词当开头。
+    if ($cityZhOnly) { return $false }
     foreach ($g in $script:BwTriadGeneric) {
       if ($rest.StartsWith($g, [StringComparison]::Ordinal)) { return $false }
     }
@@ -5383,8 +5394,10 @@ function Test-BwPoolChineseName([string]$name, [string]$origname, [string]$desc,
   # 2026-11-12 用户「地理位置依靠页面里的坐标来判断」: 有GPS坐标时, Nominatim在线反查优先,
   # 不从英文描述文字里硬抠地名。反查失败再退回文字解析, 最后才用离线坐标表兜底。
   if ($gps) { try { $geo = [string](Get-BwNominatimReverse $gps) } catch {} }
-  if (-not $geo) { try { $geo = [string](Get-BwGeoLabel ((([string]$origname) + ' ' + ([string]$desc) + ' ' + ([string]$cats)))) } catch {} }
+  # 2026-12-18 用户「用页面 GPS 反查具体地名」: 有坐标时, 离线坐标表要排在英文文字解析之前 ——
+  # 实测文字解析把新西兰基督城认成"德国"、把智利丘基卡马塔认成"美国犹他州", 错国家比只到国家更糟。
   if (-not $geo -and $gps) { try { $geo = [string](Get-BwGeoFromCoord $gps) } catch {} }
+  if (-not $geo) { try { $geo = [string](Get-BwGeoLabel ((([string]$origname) + ' ' + ([string]$desc) + ' ' + ([string]$cats)))) } catch {} }
   $check = [string]$name
   if ($geo) {
     $country = ''
@@ -5419,6 +5432,17 @@ function Test-BwPoolChineseName([string]$name, [string]$origname, [string]$desc,
           }
         }
       }
+    }
+    if (-not $ok) {
+      # 2026-12-18 用户「用页面 GPS 反查具体地名」: 判不过就用 GPS 反查出的中文地名把名字补具体,
+      # 再按同一套三要素复判。补出来仍不过才拒。标准一个字没降, 只是让名字有据可写。
+      try {
+        $fixed2 = Repair-BwNameWithGeo $check $geo
+        if ($fixed2 -and (Test-BwNameTriad $fixed2 '' $geo)) {
+          $check = $fixed2; $ok = $true
+          Log ('命名按 GPS 地名补全: ' + $fixed2)
+        }
+      } catch {}
     }
     if ($ok -and $FixedName) { $FixedName.Value = $check }   # 把补过地名/国家的名字回传，落盘与判定同源
     return $ok
@@ -5493,9 +5517,13 @@ function Get-BwGeoFromCoord([string]$gps) {
   $mLon = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([EW])')
   if (-not ($mLat.Success -and $mLon.Success)) { return '' }
   $lat = [double]$mLat.Groups[1].Value
-  if ($mLat.Groups[2].Value -eq 'S') { $lat = -$lat }
+  # 2026-12-18: 只在数值为正时才按方向取反。原来无条件取反, 遇到 "-43.5°S" 这种双负写法
+  # 会翻成北纬 43.5(奥克兰以北海面), 反查必然空 -> 掉到英文文字猜地名(基督城被判成德国)。
+  if ($mLat.Groups[2].Value -eq 'S' -and $lat -gt 0) { $lat = -$lat }
+  elseif ($mLat.Groups[2].Value -eq 'N' -and $lat -lt 0) { $lat = -$lat }
   $lon = [double]$mLon.Groups[1].Value
-  if ($mLon.Groups[2].Value -eq 'W') { $lon = -$lon }
+  if ($mLon.Groups[2].Value -eq 'W' -and $lon -gt 0) { $lon = -$lon }
+  elseif ($mLon.Groups[2].Value -eq 'E' -and $lon -lt 0) { $lon = -$lon }
   if ([math]::Abs($lat) -gt 90 -or [math]::Abs($lon) -gt 180) { return '' }
   # 主要城市代表点：坐标在半径内返回「国家·城市」。半径按城市尺度给，宁小勿大。
   # (lat, lon, 半径度, "国家·城市")
@@ -5574,15 +5602,95 @@ function Get-BwGeoFromCoord([string]$gps) {
 # 在线反查。坐标直接得到中文国家+具体地名(城市/公园/湖/山), 不从描述文字硬抠。
 # 免费无密钥, 限速1次/秒(与Commons 1.5s间隔兼容), 结果缓存到本地JSON不重复请求。
 # 返回格式与 Get-BwGeoFromCoord 一致: "国家" 或 "国家·具体地名"。
+# 2026-12-18 用户「用页面 GPS 反查具体地名」: Nominatim 的 accept-language=zh 会把简体+繁体
+# 两份一起返回, 实测缓存里出现 "荷兰 / 荷蘭·Joure"、"英国;英國·Argyllshire" 这种值 ——
+# 名字里带斜杠, 三要素闸门按国名开头一比就永远对不上, 图全被挡在池外。
+# 这里把一坨并列写法收敛成「国家·地点」两段纯中文, 读缓存和写缓存两边都过一遍。
+function Format-BwGeoName([string]$v) {
+  if (-not $v) { return '' }
+  # 繁体字一级简表(只收会出现在国名/常见地名里的字), 检测与替换共用一份。
+  # 2026-12-18: accept-language=zh 会直接回繁体(实测 Mallnitz -> "奧地利"、基督城 -> "紐西蘭/新西兰"),
+  # 名字必须跟库里的简体国名对得上, 否则三要素闸门按「奥地利」开头一比就不过。只做字级替换。
+  $trad = @{ '奧'='奥'; '國'='国'; '蘭'='兰'; '爾'='尔'; '馬'='马'; '維'='维'; '亞'='亚'; '時'='时';
+    '島'='岛'; '灣'='湾'; '鎮'='镇'; '縣'='县'; '區'='区'; '臺'='台'; '義'='义'; '納'='纳';
+    '羅'='罗'; '門'='门'; '開'='开'; '東'='东'; '豐'='丰'; '陽'='阳'; '陰'='阴'; '聖'='圣';
+    '節'='节'; '點'='点'; '約'='约'; '紅'='红'; '黃'='黄'; '倫'='伦'; '頓'='顿'; '蘇'='苏';
+    '薩'='萨'; '萊'='莱'; '麥'='麦'; '魯'='鲁'; '賓'='宾'; '濟'='济'; '內'='内'; '兩'='两';
+    '韓'='韩'; '華'='华'; '廣'='广'; '寧'='宁'; '紐'='纽'; '鄉'='乡'; '莊'='庄'; '澤'='泽';
+    '壩'='坝'; '灘'='滩'; '嶺'='岭'; '巖'='岩'; '澗'='涧'; '溝'='沟'; '橋'='桥'; '樹'='树';
+    '慶'='庆'; '興'='兴'; '樂'='乐'; '龍'='龙'; '鳳'='凤'; '鷹'='鹰'; '鶴'='鹤'; '龜'='龟';
+    '鐵'='铁'; '銀'='银'; '銅'='铜'; '鋼'='钢'; '舊'='旧'; '萬'='万'; '億'='亿'; '壽'='寿';
+    '寶'='宝'; '崗'='岗'; '廟'='庙'; '觀'='观'; '廳'='厅'; '園'='园'; '圓'='圆'; '圖'='图';
+    '團'='团'; '廠'='厂'; '張'='张'; '強'='强'; '氣'='气'; '漢'='汉'; '滿'='满'; '漁'='渔';
+    '潔'='洁'; '濃'='浓'; '無'='无'; '煙'='烟'; '熱'='热'; '燈'='灯'; '爭'='争'; '牆'='墙';
+    '獎'='奖'; '獸'='兽'; '畫'='画'; '異'='异'; '當'='当'; '監'='监'; '盤'='盘'; '盧'='卢';
+    '眾'='众'; '稅'='税'; '穩'='稳'; '窮'='穷'; '競'='竞'; '筆'='笔'; '築'='筑'; '簡'='简';
+    '織'='织'; '繼'='继'; '續'='续'; '網'='网'; '聲'='声'; '聽'='听'; '肅'='肃'; '腦'='脑';
+    '臉'='脸'; '臨'='临'; '艙'='舱'; '藝'='艺'; '藥'='药'; '處'='处'; '號'='号'; '蟲'='虫';
+    '衛'='卫'; '裝'='装'; '規'='规'; '視'='视'; '親'='亲'; '覺'='觉'; '計'='计'; '訂'='订';
+    '認'='认'; '讓'='让'; '議'='议'; '護'='护'; '變'='变'; '豬'='猪'; '貓'='猫'; '貝'='贝';
+    '負'='负'; '財'='财'; '貨'='货'; '質'='质'; '購'='购'; '費'='费'; '資'='资'; '賞'='赏';
+    '賴'='赖'; '贊'='赞'; '車'='车'; '軍'='军'; '軟'='软'; '較'='较'; '載'='载'; '輪'='轮';
+    '輸'='输'; '轉'='转'; '辦'='办'; '農'='农'; '邊'='边'; '郵'='邮'; '醫'='医'; '針'='针';
+    '鈴'='铃'; '鉛'='铅'; '錄'='录'; '錢'='钱'; '錦'='锦'; '鍵'='键'; '鐘'='钟'; '長'='长';
+    '閃'='闪'; '閉'='闭'; '閱'='阅'; '關'='关'; '陣'='阵'; '階'='阶'; '陸'='陆'; '隊'='队';
+    '隨'='随'; '險'='险'; '隱'='隐'; '雙'='双'; '雜'='杂'; '雞'='鸡'; '離'='离'; '難'='难';
+    '雲'='云'; '電'='电'; '霧'='雾'; '靈'='灵'; '頁'='页'; '項'='项'; '順'='顺'; '須'='须';
+    '預'='预'; '領'='领'; '頭'='头'; '頻'='频'; '顆'='颗'; '題'='题'; '類'='类'; '顯'='显';
+    '風'='风'; '飛'='飞'; '飯'='饭'; '飲'='饮'; '館'='馆'; '駕'='驾'; '駐'='驻'; '騎'='骑';
+    '驗'='验'; '驚'='惊'; '體'='体'; '魚'='鱼'; '鳥'='鸟'; '鳴'='鸣'; '麗'='丽'; '黨'='党';
+    '齊'='齐'; '齒'='齿'
+  }
+  $tradPat = '[' + ([string]::Join('', @($trad.Keys | ForEach-Object { [string]$_ }))) + ']'
+  $out = @()
+  foreach ($p in @(([string]$v) -split '·')) {
+    $s = ([string]$p).Trim()
+    if (-not $s) { continue }
+    $sub = @((($s -split '\s*[/;；|]\s*') | ForEach-Object { ([string]$_).Trim() }) | Where-Object { $_ })
+    if ($sub.Count -gt 1) {
+      # "紐西蘭/新西兰" 这种简繁并列: 优先取不含繁体字的段, 没有简体段才退回第一段
+      $pick = [string]$sub[0]
+      foreach ($x in $sub) { if ([string]$x -notmatch $tradPat) { $pick = [string]$x; break } }
+      $s = $pick
+    }
+    $s = $s.Trim(' ', '，', ',', '、')
+    if ($s) { $out += $s }
+    if ($out.Count -ge 2) { break }
+  }
+  $s = (@($out) -join '·')
+  foreach ($k2 in @($trad.Keys)) { $s = $s.Replace([string]$k2, [string]$trad[$k2]) }
+  return $s
+}
+# 国家码 -> 中文: Nominatim 在某些点上只回 country_code、不回 country(实测新西兰基督城那一点
+# 直接给空), 旧代码于是 return '' -> 落到英文描述文字猜地名, 把新西兰认成德国。
+$script:BwCcZh = @{
+  'nz'='新西兰'; 'au'='澳大利亚'; 'us'='美国'; 'ca'='加拿大'; 'gb'='英国'; 'ie'='爱尔兰';
+  'fr'='法国'; 'de'='德国'; 'at'='奥地利'; 'ch'='瑞士'; 'it'='意大利'; 'es'='西班牙';
+  'pt'='葡萄牙'; 'nl'='荷兰'; 'be'='比利时'; 'dk'='丹麦'; 'se'='瑞典'; 'no'='挪威';
+  'fi'='芬兰'; 'is'='冰岛'; 'pl'='波兰'; 'cz'='捷克'; 'sk'='斯洛伐克'; 'hu'='匈牙利';
+  'ro'='罗马尼亚'; 'bg'='保加利亚'; 'gr'='希腊'; 'hr'='克罗地亚'; 'si'='斯洛文尼亚';
+  'rs'='塞尔维亚'; 'ua'='乌克兰'; 'ru'='俄罗斯'; 'tr'='土耳其'; 'ma'='摩洛哥';
+  'eg'='埃及'; 'za'='南非'; 'ke'='肯尼亚'; 'tz'='坦桑尼亚'; 'et'='埃塞俄比亚';
+  'cn'='中国'; 'jp'='日本'; 'kr'='韩国'; 'in'='印度'; 'np'='尼泊尔'; 'bt'='不丹';
+  'lk'='斯里兰卡'; 'th'='泰国'; 'vn'='越南'; 'la'='老挝'; 'kh'='柬埔寨'; 'mm'='缅甸';
+  'my'='马来西亚'; 'id'='印度尼西亚'; 'ph'='菲律宾'; 'sg'='新加坡'; 'mv'='马尔代夫';
+  'br'='巴西'; 'ar'='阿根廷'; 'cl'='智利'; 'pe'='秘鲁'; 'bo'='玻利维亚'; 'ec'='厄瓜多尔';
+  'co'='哥伦比亚'; 've'='委内瑞拉'; 'mx'='墨西哥'; 'cr'='哥斯达黎加'; 'pa'='巴拿马';
+  'cu'='古巴'; 'gt'='危地马拉'; 'uy'='乌拉圭'; 'py'='巴拉圭'
+}
 function Get-BwNominatimReverse([string]$gps) {
   if (-not $gps) { return '' }
   $mLat = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([NS])')
   $mLon = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([EW])')
   if (-not ($mLat.Success -and $mLon.Success)) { return '' }
   $lat = [double]$mLat.Groups[1].Value
-  if ($mLat.Groups[2].Value -eq 'S') { $lat = -$lat }
+  # 2026-12-18: 只在数值为正时才按方向取反。原来无条件取反, 遇到 "-43.5°S" 这种双负写法
+  # 会翻成北纬 43.5(奥克兰以北海面), 反查必然空 -> 掉到英文文字猜地名(基督城被判成德国)。
+  if ($mLat.Groups[2].Value -eq 'S' -and $lat -gt 0) { $lat = -$lat }
+  elseif ($mLat.Groups[2].Value -eq 'N' -and $lat -lt 0) { $lat = -$lat }
   $lon = [double]$mLon.Groups[1].Value
-  if ($mLon.Groups[2].Value -eq 'W') { $lon = -$lon }
+  if ($mLon.Groups[2].Value -eq 'W' -and $lon -gt 0) { $lon = -$lon }
+  elseif ($mLon.Groups[2].Value -eq 'E' -and $lon -lt 0) { $lon = -$lon }
   if ([math]::Abs($lat) -gt 90 -or [math]::Abs($lon) -gt 180) { return '' }
   # 缓存键: 精确到小数点后3位(约100米半径), 同一位置不重复请求
   $key = ('{0:F3},{1:F3}' -f $lat, $lon)
@@ -5594,7 +5702,11 @@ function Get-BwNominatimReverse([string]$gps) {
       if ($raw) {
         $cached = $raw | ConvertFrom-Json
         if ($cached -and $cached.PSObject.Properties.Name -contains $key) {
-          return [string]$cached.$key
+          # 旧缓存里有 "荷兰 / 荷蘭·Joure" 这种毒值, 读出来先规整再用
+          $cv = Format-BwGeoName ([string]$cached.$key)
+          # 2026-12-18: 旧缓存里的拉丁地名(Mallnitz / Curry Village)拼不进中文名, 一律丢弃重查,
+          # 重查时中文地名优先(州/县), 才能给出「奥地利·克恩顿州」这种写得进名字的地点。
+          if ($cv -and ($cv -notmatch '[A-Za-z]')) { return $cv }
         }
       }
     } catch {}
@@ -5603,24 +5715,52 @@ function Get-BwNominatimReverse([string]$gps) {
   $ua = 'MSWallpaperAssistant/2.4.7 (https://github.com/kele551/ms-wallpaper-assistant)'
   $url = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json&accept-language=zh&zoom=14"
   $resp = $null
+  # 2026-11-29: 到点换图期间按剩余时间收手(Nominatim 原来固定 10 秒、每个候选都调一次)
+  $nmTo = Get-BwLeftCap 5
+  if ($nmTo -le 0) { return '' }
   try {
-    # 2026-11-29: 到点换图期间按剩余时间收手(Nominatim 原来固定 10 秒、每个候选都调一次)
-    $nmTo = Get-BwLeftCap 5
-    if ($nmTo -le 0) { return '' }
     Start-Sleep -Milliseconds 1100
     $resp = Invoke-RestMethod -Uri $url -UserAgent $ua -TimeoutSec $nmTo -UseBasicParsing
-  } catch { return '' }
-  if (-not $resp -or -not $resp.address) { return '' }
-  $addr = $resp.address
-  $country = [string]$addr.country
-  if (-not $country) { return '' }
-  # 具体地名优先级: 找最能代表画面位置的专名(公园/湖/山/城市/镇), 排除国家名本身
-  $place = ''
-  foreach ($field in @('national_park','park','nature_reserve','lake','mountain','city','town','village','county','state_district','suburb')) {
-    $v = [string]$addr.$field
-    if ($v -and $v.Trim() -ne '' -and $v.Trim() -ne $country) { $place = $v.Trim(); break }
+  } catch { $resp = $null }
+  $addr = $null
+  if ($resp -and $resp.address) { $addr = $resp.address }
+  # 2026-12-18: z14 会偶发断连(实测新西兰基督城那一点直接报「基础连接已经关闭」), 旧代码在这里
+  # return '' -> 掉到英文文字猜地名, 把新西兰认成德国。放大到 zoom=10 再试一次。
+  if (-not $addr) {
+    try {
+      $nmTo2 = Get-BwLeftCap 5
+      if ($nmTo2 -gt 0) {
+        Start-Sleep -Milliseconds 1100
+        $url2 = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json&accept-language=zh&zoom=10"
+        $r2 = Invoke-RestMethod -Uri $url2 -UserAgent $ua -TimeoutSec $nmTo2 -UseBasicParsing
+        if ($r2 -and $r2.address) { $addr = $r2.address }
+      }
+    } catch {}
   }
+  if (-not $addr) { return '' }
+  $country = Format-BwGeoName ([string]$addr.country)
+  # 有些点只回 country_code(基督城放大后 country 是 "紐西蘭/新西兰", 经清洗已是简体; 个别点两样都缺)。
+  if (-not $country) {
+    $cc = ([string]$addr.country_code).Trim().ToLower()
+    if ($cc -and $script:BwCcZh.ContainsKey($cc)) { $country = [string]$script:BwCcZh[$cc] }
+  }
+  if (-not $country) { return '' }
+  # 具体地名优先级: 找最能代表画面位置的专名(公园/湖/山/城市/镇), 排除国家名本身。
+  # 2026-12-18 补 hamlet/locality/island/region: 山区小村、孤岛这类点原来一个都不命中,
+  # 只剩国家名, 三要素里"具体地点"无从可写。
+  $place = ''
+  $placeLatin = ''
+  foreach ($field in @('national_park','park','nature_reserve','lake','mountain','city','town','village','hamlet','island','locality','county','state_district','state','region','suburb')) {
+    $v = Format-BwGeoName ([string]$addr.$field)
+    if (-not $v -or $v -eq $country) { continue }
+    # 2026-12-18: 中文地名优先 —— 只有中文地名能进中文名(Mallnitz 这种拉丁名拼进去就是中英混排,
+    # 闸门直接拒), 所以宁可用州/县的中文名, 也不拿更精确但写不进名字的拉丁村名。
+    if ($v -match '^[\u4e00-\u9fa5]{2,10}$') { $place = $v; break }
+    if (-not $placeLatin) { $placeLatin = $v }
+  }
+  if (-not $place) { $place = $placeLatin }
   $result = if ($place) { "$country·$place" } else { $country }
+  $result = Format-BwGeoName $result
   # 写缓存(追加而非全量重写, 小文件直接覆盖)
   try {
     $obj = @{}
@@ -5676,19 +5816,60 @@ function Repair-BwNameHead([string]$name, [string]$geo) {
     return $name
   }
   if ($name -match '[，,]') { return $name }
+  # 2026-12-18: 名字开头已经是别的国家(「德国的市政厅」而坐标在新西兰)时, 不要再往前叠国家 ——
+  # 否则拼出「新西兰德国的市政厅」这种怪物, 还能一路混过闸门(实测真出现了)。
+  # 国家冲突原样返回, 交给三要素闸门按坐标国家判掉, 这张图退回候选池。
+  try {
+    if (-not $script:BwTriadCountries) { [void](Test-BwNameTriad '__init__' '' '') }
+    foreach ($cc in $script:BwTriadCountries) {
+      if (([string]$cc -ne $country) -and $name.StartsWith([string]$cc, [StringComparison]::Ordinal)) { return $name }
+    }
+  } catch {}
   $city = Get-BwGeoCity $geo
+  # 2026-12-18: GPS 反查回来的地名常常是拉丁字母(Mallnitz / Curry Village / Linwood-Central-...),
+  # 拼进名字就成了中英混排, 直接被闸门按「含英文字母」拒掉。只有纯中文地名才参与拼名。
+  $cityZh = [bool]($city -and ($city -match '^[\u4e00-\u9fa5]{2,10}$'))
   # 名字自己以城市开头（"纽约市西43街…"）：只在前面补国家，别再叠一遍城市。
-  if ($city -and $city.Length -ge 2 -and $name.StartsWith($city, [StringComparison]::Ordinal)) {
+  if ($cityZh -and $name.StartsWith($city, [StringComparison]::Ordinal)) {
     if (($country.Length + $name.Length) -le 48) { return ($country + $name) }
     return $name
   }
   # 名字里没提城市：补「国家+城市」，比只补国家更像人话（美国旧金山雾中的…站）。
-  if ($city -and $city.Length -ge 2 -and $name.IndexOf($city, [StringComparison]::Ordinal) -lt 0) {
+  if ($cityZh -and $name.IndexOf($city, [StringComparison]::Ordinal) -lt 0) {
     $head = $country + $city
     if (($head.Length + $name.Length) -le 48) { return ($head + $name) }
   }
   if (($country.Length + $name.Length) -le 48) { return ($country + $name) }
   return $name
+}
+# 2026-12-18 用户「用页面 GPS 反查具体地名」: 闸门判不过时, 拿 GPS 反查出来的中文地名
+# 把名字补具体(「奥地利的山峦」-> 「奥地利克恩顿州的山峦」), 再按同一套三要素复判。
+# 只在反查给出中文地名时动手; 拉丁地名(Mallnitz/Curry Village)不进中文名, 直接放弃。
+function Repair-BwNameWithGeo([string]$name, [string]$geo) {
+  if (-not $name -or -not $geo) { return '' }
+  $country = [string](Get-BwGeoCountry $geo)
+  $city = [string](Get-BwGeoCity $geo)
+  if (-not $country) { return '' }
+  if (-not ($city -and ($city -match '^[\u4e00-\u9fa5]{2,10}$'))) { return '' }
+  if ($name.IndexOf($city, [StringComparison]::Ordinal) -ge 0) { return '' }
+  $rest = $name
+  $strip = ''
+  if ($rest.StartsWith($country, [StringComparison]::Ordinal)) { $strip = $country }
+  else {
+    try {
+      foreach ($cc in $script:BwTriadCountries) {
+        if ($rest.StartsWith([string]$cc, [StringComparison]::Ordinal) -and ([string]$cc).Length -gt $strip.Length) { $strip = [string]$cc }
+      }
+    } catch {}
+  }
+  if ($strip) { $rest = $rest.Substring($strip.Length) }
+  $rest = $rest.TrimStart('的', '，', ',', '、', '；', ';', '：', ':', ' ')
+  if (-not $rest) { return '' }
+  $out = $country + $city + '的' + $rest
+  if ($out.Length -gt 46) { return '' }
+  if ($out -match '[A-Za-z<>\\]|…') { return '' }
+  if ($out -eq $name) { return '' }
+  return $out
 }
 # 老图的内嵌介绍（zhdesc）就是页面自己那句话，比离线词典更具体。这里把它整理成名字：
 # 去掉开头/句末的日期与时刻（拍摄日已经在底部署名行写着），补上国家，过同一套闸门。
