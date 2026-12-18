@@ -6924,6 +6924,18 @@ function Get-BwCommonsCandidates([string]$kw) {
     # deepcategory 精选池: Wikimedia 搜索已保证图片在分类树里, 不再要求图片自己挂父类标签
     if (-not $honorVal -and $kw -eq '精选自然') { $honorVal = 'Commons 精选自然' }
     if (-not $honorVal -and $kw -eq '精选建筑') { $honorVal = 'Commons 精选建筑' }
+    # 2026-12-18 修: 上面两条写死只认「精选自然/精选建筑」, 而这次扩到 18 条评审词后,
+    # 精选风景/山脉/湖泊/日落/海岸/森林、优质风景/山脉/湖泊/日落/山谷/瀑布/海岸/雪景、
+    # 优质楼宇/城堡、精选桥梁 这些检索式命中的图, 页面分类叫 "Featured pictures of mountains"
+    # 而不是 "Winners of Wiki Loves X", Get-BwHonorLabel 认不出来 -> 被下一行当成
+    # 「页面无真实获奖分类」挡掉。实测「精选风景」50 张过完其它闸还剩 12 张、最终候选 0 张。
+    # 评审池(Featured/Quality)本身就是社群评审结果, 按检索式类型直接给标识。
+    if (-not $honorVal -and $hq) {
+      if ($hq -match '(?i)Featured pictures?') { $honorVal = 'Commons 精选' }
+      elseif ($hq -match '(?i)Quality images?') { $honorVal = 'Commons 优质' }
+      elseif ($hq -match '(?i)Pictures of the Year') { $honorVal = 'Commons 年度图片' }
+      elseif ($hq -match '(?i)Winners of Wiki Loves') { $honorVal = 'Commons 获奖' }
+    }
     if ($hq -and -not $honorVal) {
       Log ('荣誉池命中但页面无真实获奖分类, 不入池: ' + ([string]$p.title -replace '^File:', ''))
       continue
@@ -7133,6 +7145,18 @@ function Get-BwPicsumCandidates([string]$kw) {
     # deepcategory 精选池: Wikimedia 搜索已保证图片在分类树里, 不再要求图片自己挂父类标签
     if (-not $honorVal -and $kw -eq '精选自然') { $honorVal = 'Commons 精选自然' }
     if (-not $honorVal -and $kw -eq '精选建筑') { $honorVal = 'Commons 精选建筑' }
+    # 2026-12-18 修: 上面两条写死只认「精选自然/精选建筑」, 而这次扩到 18 条评审词后,
+    # 精选风景/山脉/湖泊/日落/海岸/森林、优质风景/山脉/湖泊/日落/山谷/瀑布/海岸/雪景、
+    # 优质楼宇/城堡、精选桥梁 这些检索式命中的图, 页面分类叫 "Featured pictures of mountains"
+    # 而不是 "Winners of Wiki Loves X", Get-BwHonorLabel 认不出来 -> 被下一行当成
+    # 「页面无真实获奖分类」挡掉。实测「精选风景」50 张过完其它闸还剩 12 张、最终候选 0 张。
+    # 评审池(Featured/Quality)本身就是社群评审结果, 按检索式类型直接给标识。
+    if (-not $honorVal -and $hq) {
+      if ($hq -match '(?i)Featured pictures?') { $honorVal = 'Commons 精选' }
+      elseif ($hq -match '(?i)Quality images?') { $honorVal = 'Commons 优质' }
+      elseif ($hq -match '(?i)Pictures of the Year') { $honorVal = 'Commons 年度图片' }
+      elseif ($hq -match '(?i)Winners of Wiki Loves') { $honorVal = 'Commons 获奖' }
+    }
     if ($hq -and -not $honorVal) {
       Log ('荣誉池命中但页面无真实获奖分类, 不入池: ' + ([string]$p.title -replace '^File:', ''))
       continue
