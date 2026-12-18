@@ -3928,6 +3928,16 @@ function Get-BwHonorQueries {
     'WLE决赛'       = 'incategory:"Finalists of Wiki Loves Earth in Spain 2015"'
     '精选自然'      = 'deepcategory:"Featured pictures of nature"'
     '精选建筑'      = 'deepcategory:"Featured pictures of architecture"'
+    # 2026-12-18: 用户「维基的图片效果还是不太理想」。原池只吃「精选自然」，里面混着
+    # 大量动植物特写，风景类命中面窄。下面两条是当天联网实测的**风景专池**：
+    #   deepcategory:"Featured pictures of landscapes" -> 4187
+    #   deepcategory:"Quality images of landscapes"   -> 11259
+    # Quality images 是社群逐张评审通过的「高质量图」，构图、光线、分辨率都有门槛，
+    # 正好补上"精选自然里没有好风景"这个缺口；数量足够，不会翻到头就只剩老图。
+    # 反证（实测命中 0，别加）：Featured pictures of places / of Earth /
+    #   Wiki Loves Earth winners / of places in Asia —— 这几个根分类都不存在。
+    '精选风景'      = 'deepcategory:"Featured pictures of landscapes"'
+    '优质风景'      = 'deepcategory:"Quality images of landscapes"'
   }
 }
 function Get-BwHonorQuery([string]$kw) {
@@ -3946,7 +3956,7 @@ function Get-BwHonorAliases([psobject]$c, [string]$key) {
     $s = ([string]$v).Trim().ToLower()
     if (@('off','false','0','no','关') -contains $s) { return @() }
   }
-  if ([string]$key -eq 'commons') { return @('精选自然','WLE获奖','年度图片','WLE德国获奖','WLE决赛') }
+  if ([string]$key -eq 'commons') { return @('精选风景','优质风景','精选自然','WLE获奖','年度图片','WLE德国获奖','WLE决赛') }
   if ([string]$key -eq 'picsum')  { return @('精选建筑','WLM德国获奖','年度图片','WLM2013获奖','WLM2014获奖','WLM2015获奖','WLM2016获奖','WLM俄罗斯获奖') }
   return @()
 }
