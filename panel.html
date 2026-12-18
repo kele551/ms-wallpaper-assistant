@@ -628,6 +628,7 @@
             <span class="chip lib-chip" data-src="spotlight">聚焦</span>
             <span class="chip lib-chip" data-src="commons">万象</span>
             <span class="chip lib-chip" data-src="picsum">随拍</span>
+            <span class="chip lib-chip" data-src="wallhaven">精选</span>
             <span class="chip lib-chip" data-src="local" id="libLocalChip" style="display:none">本地文件夹</span>
             <button class="btn ghost sm" id="libFav">只看收藏</button>
             <button class="btn ghost sm" id="libOpenDir">打开这个库的文件夹</button>
@@ -694,6 +695,7 @@
               <span class="chip" id="modeBing" data-mode="bing" title="只换必应每日一图，一天一张">只换必应</span>
               <span class="chip" id="modeCommons" data-mode="commons" title="只在万象图库里循环">只换万象</span>
               <span class="chip" id="modePicsum" data-mode="picsum" title="只在随拍图库里循环">只换随拍</span>
+              <span class="chip" id="modeWallhaven" data-mode="wallhaven" title="只在精选壁纸图库里循环（Wallhaven 实拍大片）">只换精选</span>
             </div>
           </div>
           <div class="set">
@@ -801,6 +803,7 @@
               <div class="capline" id="capRowSpot"><span class="capname">聚焦</span><span class="captrack"><i id="capSpotBar"></i></span><span class="capnum" id="capSpot">—</span></div>
               <div class="capline" id="capRowCommons"><span class="capname">万象</span><span class="captrack"><i id="capCommonsBar"></i></span><span class="capnum" id="capCommons">—</span></div>
               <div class="capline" id="capRowPicsum"><span class="capname">随拍</span><span class="captrack"><i id="capPicsumBar"></i></span><span class="capnum" id="capPicsum">—</span></div>
+              <div class="capline" id="capRowWallhaven"><span class="capname">精选</span><span class="captrack"><i id="capWallhavenBar"></i></span><span class="capnum" id="capWallhaven">—</span></div>
               <div class="capline" id="capRowLocal"><span class="capname">本地</span><span class="captrack"><i id="capLocalBar"></i></span><span class="capnum" id="capLocal">—</span></div>
             </div>
           </div>
@@ -1761,7 +1764,7 @@ function render(s){
              : (mode === "picsum") ? (cnt.picsum || 0)
              : (mode === "bing") ? (cnt.bing || 0)
              : (cnt.spotlight || 0);
-  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库" };
+  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库", wallhaven:"精选库" };
   setText("nextSub", "每 " + fmtCycle(cycMin) + " · 图库 " + libNum + " 张 · 收藏"
     + (s.favCount || 0) + " 张" + (s.local && s.local.count ? (" · 本地 " + s.local.count + " 张") : ""));
 
@@ -1867,9 +1870,10 @@ function render(s){
   var capFallback = (cfg.lib_cap == null ? 200 : cfg.lib_cap);
   capLine("capCommonsBar", "capCommons", cnt.commons, (sc.commons == null ? capFallback : sc.commons), false);
   capLine("capPicsumBar",  "capPicsum",  cnt.picsum,  (sc.picsum  == null ? capFallback : sc.picsum),  false);
+  capLine("capWallhavenBar", "capWallhaven", cnt.wallhaven, (sc.wallhaven == null ? capFallback : sc.wallhaven), false);
   capLine("capLocalBar", "capLocal", local.count, 0, !local.dir);
   /* 当前模式那一行高亮：接替被删掉的「库里有多少」，指明正在轮的是哪个库 */
-  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum" };
+  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum", wallhaven:"capRowWallhaven" };
   for (var ck in capRows) {
     var cel = $(capRows[ck]);
     if (cel) cel.className = "capline" + (ck === mode ? " cur" : "");
@@ -2155,7 +2159,7 @@ function renderHistory(list, curName){
    模式与图库口径对齐 —— 手动切模式、或从图库点一张别的库的图(后端自动归模式),
    图库筛选都跟着切到那个库, 不让"随拍模式里翻着万象的图"这种混搭出现。 */
 function setLibSrcForMode(m){
-  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum" })[m] || m;
+  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum", wallhaven:"wallhaven" })[m] || m;
   var chips = document.querySelectorAll(".lib-chip[data-src]");
   var hit = null;
   Array.prototype.forEach.call(chips, function(c){ if (c.getAttribute("data-src") === want) hit = c; });
@@ -2447,11 +2451,11 @@ function curMode(){
   var cfg = (S && S.cfg) || {};
   if (cfg.wallpaper_mode){
     var m = ("" + cfg.wallpaper_mode).toLowerCase();
-    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum") return m;
+    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum" || m === "wallhaven") return m;
   }
   return cfg.bing_only ? "bing" : "focus";
 }
-var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍" };
+var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍", wallhaven:"只换精选" };
 /* 更换模式: 切过去后端会清空旧队列、按新模式重洗, 并当场换一张 */
 function setMode(m){
   var cur = curMode();
@@ -2468,7 +2472,7 @@ function setMode(m){
     });
   });
 }
-["focus","bing","commons","picsum"].forEach(function(m){
+["focus","bing","commons","picsum","wallhaven"].forEach(function(m){
   var el = $("mode" + m.charAt(0).toUpperCase() + m.slice(1));
   if (el) el.addEventListener("click", function(){ setMode(m); });
 });
