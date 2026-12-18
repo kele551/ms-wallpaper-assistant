@@ -675,7 +675,7 @@ function Get-BwConfig {
   # 两个字段必须同口径: 后台/前端还有多处直接读 bing_only(24 小时节奏、tick、历史筛选)。
   # 手改 config.json 只写了一个时, 这里以 wallpaper_mode 为准把另一个对齐。
   $wmNow = ([string]$c.wallpaper_mode).Trim().ToLower()
-  if (@('focus','bing','commons','picsum') -notcontains $wmNow) { $wmNow = 'focus' }
+  if (@('focus','bing','commons','picsum','wallhaven') -notcontains $wmNow) { $wmNow = 'focus' }
   Add-Member -InputObject $c NoteProperty wallpaper_mode $wmNow -Force
   Add-Member -InputObject $c NoteProperty bing_only ([bool]($wmNow -eq 'bing')) -Force
   if (-not $c.PSObject.Properties['desktop_shortcut']) { Add-Member -InputObject $c NoteProperty desktop_shortcut 'on' -Force }
@@ -1145,6 +1145,27 @@ function Test-BwIsLoopbackHttp([string]$url) {
   return ([string]$url) -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?($|/)'
 }
 # 升级请求一律直连(不绕本机代理: 本机代理可能正是狐径, 而 Gitee 本来就直连更快)
+# 系统代理对象(进程内缓存)。2026-12-18 Wallhaven 用: 该站国内直连超时, 只能经 v2rayN 的
+# HTTP 入站(127.0.0.1:10828)出去。实测 PS 5.1 下 GetSystemWebProxy() 返回的对象一握手就挂,
+# 显式 New-Object System.Net.WebProxy('http://127.0.0.1:10828') 才 200, 所以从注册表自己读地址来建。
+# 代理关着 / 读不到 -> 返回 $null, 调用方按直连处理(该源抓不到, 但不影响其它源)。
+$global:BWSysProxyObj = $null
+$global:BWSysProxyRead = $false
+function Get-BwSystemProxyObj {
+  if ($global:BWSysProxyRead) { return $global:BWSysProxyObj }
+  $global:BWSysProxyRead = $true
+  try {
+    $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($reg -and ([int]$reg.ProxyEnable -eq 1) -and [string]$reg.ProxyServer) {
+      $ps = ([string]$reg.ProxyServer).Trim()
+      if ($ps -notmatch '^[a-zA-Z]+://') { $ps = 'http://' + $ps }
+      $wp = New-Object System.Net.WebProxy($ps)
+      $wp.BypassProxyOnLocal = $false
+      $global:BWSysProxyObj = $wp
+    }
+  } catch { $global:BWSysProxyObj = $null }
+  return $global:BWSysProxyObj
+}
 function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0) {
   # 2026-10-12 (审查 P1): 原来用 WebClient.DownloadData —— $timeoutSec 根本没接到任何超时设置上,
   # 坏网口一次能挂满默认 100 秒, 三次重试叠加更久(后台巡检被一个死地址拖成好几分钟)。
@@ -1182,7 +1203,16 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0)
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       $req = [System.Net.HttpWebRequest]::Create($url)
       $req.UserAgent = 'MSWallpaperAssistant/2.4.3 (https://github.com/kele551/ms-wallpaper-assistant)'
-      $req.Proxy = $null
+      # 2026-12-18 Wallhaven 图源: wallhaven.cc 直连超时(curl 返回 000), 必须经 v2rayN 的
+      # 系统代理(127.0.0.1:10828, 规则分流)才能 200。只对这一个域名放行系统代理;
+      # 维基/必应/聚焦在国内直连就通, 仍走 $null 直连, 不多绕一跳。
+      # 实测(PS 5.1): GetSystemWebProxy() 给的对象握手会挂("unexpected error occurred on a send"),
+      # 显式 New-Object WebProxy('http://127.0.0.1:10828') 才 200 —— 必须走后者。
+      if ($url -match '(?i)^https?://([a-z0-9-]+\.)*wallhaven\.(cc|net)(/|$)') {
+        $req.Proxy = Get-BwSystemProxyObj
+      } else {
+        $req.Proxy = $null
+      }
       $req.Timeout = $attemptMs
       $req.ReadWriteTimeout = $attemptMs
       $resp = $req.GetResponse()
@@ -2229,6 +2259,7 @@ function Clear-BwUsedOldest($s, [string]$mode, [int]$want) {
     $c = Get-BwConfig
     if ($mode -eq 'commons') { $dir = Get-BwSrcDir $c 'commons' }
     elseif ($mode -eq 'picsum') { $dir = Get-BwSrcDir $c 'picsum' }
+    elseif ($mode -eq 'wallhaven') { $dir = Get-BwSrcDir $c 'wallhaven' }
     elseif ($mode -eq 'bing') { $dir = [string]$c.bing_save_dir }
     else { $dir = [string]$c.spotlight_save_dir }
     if ((-not $dir) -or (-not (Test-Path -LiteralPath $dir -PathType Container))) { return 0 }
@@ -2241,6 +2272,7 @@ function Clear-BwUsedOldest($s, [string]$mode, [int]$want) {
     # 保留下限与该源的库容上限一致 —— 只有库超过上限(与聚焦/必应同一道闸)才淘汰, 没满就一张都不删。
     if ($mode -eq 'commons') { $kc = Get-BwSrcCap $c 'commons' }
     elseif ($mode -eq 'picsum') { $kc = Get-BwSrcCap $c 'picsum' }
+    elseif ($mode -eq 'wallhaven') { $kc = Get-BwSrcCap $c 'wallhaven' }
     elseif ($mode -eq 'bing') { $kc = Get-BwBingCap $c }
     else { $kc = Get-BwLibCap $c }
     if (($kc -le 0) -or ($kc -ge 99999)) { $keepMin = 999999 } else { $keepMin = $kc }
@@ -3572,6 +3604,29 @@ function Get-BwSourceDefs {
       FullKey      = 'src_picsum_full_w'
       FullDef      = 2560
       LandscapeOnly = $false
+    },
+    [PSCustomObject]@{
+      # 2026-12-18 用户「加上第五个图源」: Pixabay 实测不可用(CDN 只公开 1280 宽,
+      # _1920/_2560/_3840 与无后缀全 403; 4K 原图字段要 approved full API access, 注册还被 CF 挡),
+      # 改接 Wallhaven —— SFW 搜索免 Key, 实测 atleast=3840x2160 + ratios=16x9 命中 5145 张,
+      # 实下 5469x3075 / 3840x2160 / 5120x2880 三张全成(2-3 MB), 内容是真实地理实拍。
+      # 命名不用它的英文 tag 直接当名字: tags 走离线词典认地名+主体(tags 常带 japan/castle),
+      # 认不出再退到关键词的中文主题词; 拍摄日没有 EXIF, 退到上传日(created_at)。
+      Key          = 'wallhaven'
+      Name         = '精选壁纸'
+      EnableKey    = 'src_wallhaven_on'
+      DirKey       = 'src_wallhaven_dir'
+      CapKey       = 'src_wallhaven_cap'
+      KwKey        = 'src_wallhaven_kw'
+      # 2026-12-18 实测: 光搜 landscape 会大量落到 CG/合成壁纸(赛博朋克城市、拼接山景、插画庭园),
+      # 那是用户明确不要的。带 photography 的标签命中量仍有 400~1200, 出来的基本是实拍。
+      DefaultKw    = 'landscape photography,nature photography,mountain photography,ocean photography,forest photography,desert photography,waterfall photography,sunrise photography'
+      MinKey       = 'src_wallhaven_min_w'
+      # API 侧已用 atleast=3840x2160 + ratios=16x9 预筛, 这里与另两源同按 2.5K 满屏线收。
+      MinDef       = 3840
+      FullKey      = 'src_wallhaven_full_w'
+      FullDef      = 2560
+      LandscapeOnly = $false
     }
   )
 }
@@ -3588,7 +3643,7 @@ function Get-BwMode {
     $c = Get-BwConfig
     if ($c -and $c.PSObject.Properties['wallpaper_mode']) {
       $m = ([string]$c.wallpaper_mode).Trim().ToLower()
-      if ($m -eq 'bing' -or $m -eq 'commons' -or $m -eq 'picsum' -or $m -eq 'focus') { return $m }
+      if ($m -eq 'bing' -or $m -eq 'commons' -or $m -eq 'picsum' -or $m -eq 'wallhaven' -or $m -eq 'focus') { return $m }
     }
     if ($c -and $c.bing_only) { return 'bing' }
   } catch {}
@@ -3599,6 +3654,7 @@ function Get-BwModeSrcKey {
   $m = Get-BwMode
   if ($m -eq 'commons') { return 'commons' }
   if ($m -eq 'picsum')  { return 'picsum' }
+  if ($m -eq 'wallhaven') { return 'wallhaven' }
   return $null
 }
 # 这个源的"最低线 / 满屏线"(像素宽)。0 = 不限。
@@ -3822,6 +3878,7 @@ function Get-BwSrcEnabled([psobject]$c, [string]$key) {
   } elseif ($c -and $c.bing_only) { $m = 'bing' }
   if ($m -eq 'commons') { return ($key -eq 'commons') }
   if ($m -eq 'picsum')  { return ($key -eq 'picsum') }
+  if ($m -eq 'wallhaven') { return ($key -eq 'wallhaven') }
   if (-not $c) { return $true }
   try {
     if (-not $c.PSObject.Properties[$def.EnableKey]) { return $false }
@@ -7139,6 +7196,7 @@ function Get-BwRotPool {
   if ($m -eq 'bing')    { return @(Get-BwBingAll) }               # 必应模式 -> 只必应库
   if ($m -eq 'commons') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
   if ($m -eq 'picsum')  { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+  if ($m -eq 'wallhaven') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
   return @()
 }
 # 一张图真的换到桌面了 -> 记进它所属源名下的 rot 表(老图回收靠它算间隔)。
@@ -7221,6 +7279,11 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
   if ($global:BWDry) {
     Log ('试运行: 本应抓取 ' + [string]$def.Name + ' 图(最多 ' + $count + ' 张), 不发请求、不下载、不写账本')
     return @()
+  }
+  # 2026-12-18 Wallhaven 走自己的取图路径: 它的详情页没有规范地理描述、也没有拍摄日期,
+  # 硬塞进 Commons 那条流(Fetch-BwCommonsPage + 中文名闸门 + 拍摄日闸门)会一张都进不来。
+  if ($key -eq 'wallhaven') {
+    return @(Invoke-BwWallhavenFetch -count $count -Quiet:$Quiet -Force:$Force -IgnoreCap:$IgnoreCap -MaxTries $MaxTries -MaxSeconds $MaxSeconds)
   }
   try {
     $c = Get-BwConfig
@@ -7611,7 +7674,264 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
   }
 }
 # 逐源抓取: 每个源各自独立, 谁失败都不影响谁。
-# [暂未启用 —— 等合适的图源] Get-BwSourceDefs 是空表时, 这里就是个空循环(不发任何请求)。
+# ======== Wallhaven 图源 (2026-12-18 接入) ========
+# 关键词: 面板里存一行, 用英文(它的 q 参数只认英文); 名字另由 Get-BwWallhavenCn 转中文。
+function Get-BwWallhavenKeywords([psobject]$c) {
+  $raw = ''
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_kw']) { $raw = [string]$c.src_wallhaven_kw } } catch { $raw = '' }
+  if (-not $raw.Trim()) { $raw = [string](Get-BwSrcDef 'wallhaven').DefaultKw }
+  # 注意: Format-BwSrcKeywords 只做清洗/截断, **不拆词**, 返回的是一条逗号串;
+  # 必须自己 -split ',' 拆成关键词数组(和其它源 3946 行同一口径)。不拆就会把整串当 q 送出去,
+  # Wallhaven 按整句匹配 -> total=0(2026-12-18 实测踩过)。
+  $txt = [string](Format-BwSrcKeywords $raw)
+  $kws = @($txt -split ',' | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+  if ($kws.Count -le 0) { $kws = @('landscape') }
+  return @($kws)
+}
+# 英文关键词 -> 中文主题词(只收对得上的; 名字必须中文, 不能让 abc 顶上去)。
+# 精确命中优先, 再按包含匹配(关键词常是 "mountain photography" 这种两词组合)。
+function Get-BwWallhavenCn([string]$kw) {
+  $t = ([string]$kw).ToLower().Trim()
+  $map = @{
+    'landscape'='风景'; 'scenery'='风景'; 'nature'='自然风光'; 'mountain'='山峦'; 'mountains'='山峦';
+    'lake'='湖泊'; 'river'='河流'; 'forest'='森林'; 'woods'='森林'; 'waterfall'='瀑布';
+    'desert'='沙漠'; 'coast'='海岸'; 'ocean'='海岸'; 'sea'='海岸'; 'beach'='海岸';
+    'autumn'='秋色'; 'fall'='秋色'; 'winter'='冬雪'; 'snow'='雪景'; 'spring'='春色';
+    'sunrise'='晨光'; 'sunset'='暮色'; 'night'='夜景'; 'city'='城市'; 'cityscape'='城市天际线';
+    'sky'='天空'; 'clouds'='云海'; 'cloud'='云海'; 'canyon'='峡谷'; 'island'='海岛';
+    'cave'='洞穴'; 'field'='田野'; 'grass'='草原'; 'fog'='雾景'; 'storm'='风暴'
+  }
+  if ($map.ContainsKey($t)) { return [string]$map[$t] }
+  foreach ($k in @('landscape','nature','mountain','lake','river','forest','waterfall','desert','coast','ocean','beach','autumn','winter','snow','sunrise','sunset','night','city','canyon','island','field','fog')) {
+    if ($t -match ('\b' + $k + '\b')) { return [string]$map[$k] }
+  }
+  return ''
+}
+# 候选: Wallhaven 公开 API(免 Key, SFW)。返回 data[] 里 id/path/尺寸/体积/上传时间/标签。
+# 排序用 favorites(收藏量高 = 观感好的那种大片)。**不能用 toplist**: 那一档要登录账号的
+# API Key, 匿名请求整页 0 结果(2026-12-18 实测踩过, 日志只报"连续 3 页无结果")。
+function Get-BwWallhavenCandidates([string]$kw, [int]$page) {
+  if ($page -lt 1) { $page = 1 }
+  $api = 'https://wallhaven.cc/api/v1/search?atleast=3840x2160&ratios=16x9&categories=100&purity=100&sorting=favorites&order=desc&page=' + $page
+  if ($kw) { $api = $api + '&q=' + [uri]::EscapeDataString($kw) }
+  $txt = Get-BwText $api 20
+  if (-not $txt) { Log ('Wallhaven 接口无返回(网络/代理): ' + $api) 'WARN'; return @() }
+  try { $j = $txt | ConvertFrom-Json } catch {
+    Log ('Wallhaven 接口返回非 JSON: ' + ([string]$txt).Substring(0, [Math]::Min(120, ([string]$txt).Length))) 'WARN'
+    return @()
+  }
+  if (-not ($j -and $j.data)) {
+    Log ('Wallhaven 接口无 data 字段: ' + ([string]$txt).Substring(0, [Math]::Min(160, ([string]$txt).Length))) 'WARN'
+    return @()
+  }
+  $out = @()
+  foreach ($d in @($j.data)) {
+    try {
+      if (-not $d.id -or -not $d.path) { continue }
+      $tagNames = @()
+      foreach ($tg in @($d.tags)) { try { if ($tg -and $tg.name) { $tagNames += [string]$tg.name } } catch {} }
+      $tags = ($tagNames -join ', ')
+      $out += [PSCustomObject]@{
+        id       = [string]$d.id
+        url      = [string]$d.path
+        link     = 'https://wallhaven.cc/w/' + [string]$d.id
+        title    = (([string]$d.id + ' ' + $tags).Trim())
+        tags     = $tags
+        w        = [int]$d.dimension_x
+        h        = [int]$d.dimension_y
+        size     = [long]$d.file_size
+        uploaded = [string]$d.created_at
+      }
+    } catch {}
+  }
+  return @($out)
+}
+# 详情接口才有 tags(搜索接口的 tags 是空的)。一次请求拿到标签, 两用:
+# ① 挡掉 CG/插画(用户只要真实地理实拍, "每日精选"那种); ② 给中文命名提供地名与主体依据。
+function Get-BwWallhavenDetail([string]$id) {
+  if (-not $id) { return $null }
+  $api = 'https://wallhaven.cc/api/v1/w/' + [uri]::EscapeDataString($id)
+  $txt = Get-BwText $api 15
+  if (-not $txt) { return $null }
+  try { $j = $txt | ConvertFrom-Json } catch { return $null }
+  if (-not ($j -and $j.data)) { return $null }
+  $names = @()
+  foreach ($t in @($j.data.tags)) { try { if ($t -and $t.name) { $names += [string]$t.name } } catch {} }
+  return [PSCustomObject]@{ tags = ($names -join ', '); data = $j.data }
+}
+# 实拍判定: 标签里出现数字绘画/3D/插画这类词就不是照片。
+# 2026-12-18 实测: 即使用 "landscape photography" 检索, general 分类里仍混着 3D 渲染小镇、
+# 赛博朋克城市、拼接山景(约每 5 张 1 张)。Wallhaven 原图已被剥掉 EXIF(实拍图也查不到机型),
+# 所以不能靠 EXIF 判, 只能看标签。判不了(标签为空)就放行, 宁可放过不误杀。
+function Test-BwWallhavenPhoto([string]$tags) {
+  if (-not ([string]$tags).Trim()) { return $true }
+  $t = ([string]$tags).ToLower()
+  $cg = '\b(digital art|digital 3d|3d|3d render|cg|cgi|render|rendering|illustration|concept art|fantasy|anime|cartoon|painting|drawing|vector art|photoshop|photo manipulation|photomanipulation|surreal|cyberpunk|game art|unreal engine|blender|octane|matte painting|fractal|abstract)\b'
+  if ($t -match $cg) { return $false }
+  return $true
+}
+# 下载刻意**不传 -TotalDeadline**: 那条路走 Get-BwBytes(Proxy=$null 直连), wallhaven 会挂死;
+# 不传时走 Invoke-WebRequest(跟随系统代理), 实测 3 张 3 成。
+function Invoke-BwWallhavenFetch([int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap, [int]$MaxTries = 0, [int]$MaxSeconds = 0) {
+  $out = @()
+  $key = 'wallhaven'
+  $def = Get-BwSrcDef $key
+  if (-not $def) { return @() }
+  if ($global:BWDry) { Log ('试运行: 本应抓取 ' + [string]$def.Name + ' 图, 不发请求、不下载'); return @() }
+  try {
+    $c = Get-BwConfig
+    if (-not (Get-BwSrcEnabled $c $key)) { Log ([string]$def.Name + ' 源已关闭(设置里可开), 跳过'); return @() }
+    $dir = Get-BwSrcDir $c $key
+    if (-not $dir) { Log ([string]$def.Name + ' 源没有配置库目录, 跳过'); return @() }
+    [void](New-BwDir $dir)
+    $now = Get-Date
+    $all = Get-BwSrcRecs
+    $rec = Get-BwSrcRec $all $key
+    $cap = Get-BwSrcCap $c $key
+    $have = @(Get-BwSrcFiles $dir)
+    if (($cap -gt 0) -and ($have.Count -ge $cap) -and (-not $IgnoreCap)) {
+      Log ([string]$def.Name + ' 源库已满(' + $have.Count + '/' + $cap + ' 张), 不再补货, 源池留着慢慢用')
+      return @()
+    }
+    if (-not ($c.auto_fetch -or $Force -or ($have.Count -eq 0))) {
+      Log ([string]$def.Name + ' 源跳过: 自动补新图关着, 且库里已有 ' + $have.Count + ' 张(不动现有这些图)')
+      return @()
+    }
+    $haveKeys = @{}
+    foreach ($f in $have) { $k = Get-BwNameKey $f.Name; if ($k) { $haveKeys[[string]$k] = $true } }
+    $seenMap = Get-BwSrcMap $rec 'seen'
+    $seen = @{}
+    foreach ($p in @($seenMap.Keys)) { $seen[[string]$p] = $true }
+    $bypassDay = ($have.Count -lt $global:BWSrcLowWater)
+    if ($bypassDay) { Log ([string]$def.Name + ' 库仅 ' + $have.Count + ' 张(低于低水位 ' + $global:BWSrcLowWater + '), 紧急补货不受每日额度限制') }
+    $allow = Get-BwFetchAllow $c $rec $count -IgnoreDailyCap:$bypassDay
+    if ($allow -le 0) { Log ([string]$def.Name + ' 本轮每日额度已用完, 不再取图'); return @() }
+    $limit = [Math]::Min($count, [Math]::Max($allow, 1))
+    $kws = @(Get-BwWallhavenKeywords $c)
+    $ki = 0
+    try { $ki = [int]$rec.kw_i } catch { $ki = 0 }
+    if ($ki -lt 0 -or $ki -ge $kws.Count) { $ki = 0 }
+    $page = 1
+    try { if ($rec.PSObject.Properties['wh_page']) { $page = [int]$rec.wh_page } } catch { $page = 1 }
+    if ($page -lt 1) { $page = 1 }
+    # 单轮尝试上限: 一页 24 张, 门槛筛掉的不会太多; 默认按"要几张翻 4 倍"给, 并尊重调用方的 MaxTries。
+    $maxTry = $limit * 4
+    if ($MaxTries -gt 0 -and $MaxTries -lt $maxTry) { $maxTry = $MaxTries }
+    if ($maxTry -lt 8) { $maxTry = 8 }
+    $deadline = $null
+    if ($MaxSeconds -gt 0) { $deadline = $now.AddSeconds($MaxSeconds) }
+    $gate = Get-BwSrcGate $c $key
+    $toSec = 90
+    try { if ($c.src_timeout_sec) { $toSec = [int]$c.src_timeout_sec } } catch { $toSec = 90 }
+    $ok = 0; $skip = 0; $fail = 0; $tries = 0; $qskip = 0; $toStreak = 0
+    $emptyPages = 0
+    while (($ok -lt $limit) -and ($tries -lt $maxTry)) {
+      if ($deadline -and ((Get-Date) -ge $deadline)) { Log ([string]$def.Name + ' 到时限(' + $MaxSeconds + ' 秒)收手, 已新增 ' + $ok); break }
+      $kw = [string]$kws[$ki]
+      if (-not $Quiet) { Write-Host ('    [精选壁纸] 检索 "' + $kw + '" 第 ' + $page + ' 页') -ForegroundColor DarkGray }
+      $cands = @(Get-BwWallhavenCandidates $kw $page)
+      if ($cands.Count -le 0) {
+        $emptyPages++
+        if ($emptyPages -ge 3) { Log ([string]$def.Name + ' 连续 ' + $emptyPages + ' 页无结果(网络或接口异常, 不影响其它源)') 'WARN'; break }
+        $ki = ($ki + 1) % $kws.Count
+        $page = 1
+        continue
+      }
+      $emptyPages = 0
+      foreach ($cd in $cands) {
+        if (($ok -ge $limit) -or ($tries -ge $maxTry)) { break }
+        if ($deadline -and ((Get-Date) -ge $deadline)) { break }
+        $tries++
+        $token = Get-BwSrcKeyToken $key ([string]$cd.id)
+        if ($seen.ContainsKey([string]$token) -or $haveKeys.ContainsKey([string]$token)) { $skip++; continue }
+        # 详情: 搜索接口不给 tags, 单独取一次 —— 先挡非实拍, 再拿地名/主体去命名。
+        $tagsTxt = ''
+        try {
+          $dt = Get-BwWallhavenDetail ([string]$cd.id)
+          if ($dt) { $tagsTxt = [string]$dt.tags }
+        } catch { $tagsTxt = '' }
+        if (-not (Test-BwWallhavenPhoto $tagsTxt)) {
+          Log ('精选壁纸 跳过非实拍(CG/插画): ' + [string]$cd.id + ' [' + $tagsTxt + ']')
+          $qskip++; $skip++
+          $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+          $seen[[string]$token] = $true
+          continue
+        }
+        $nameSource = $tagsTxt
+        if (-not $nameSource) { $nameSource = [string]$cd.tags }
+        # 名字: tags 里认出地名就「国家·地点 + 主体」, 认不出退到关键词的中文主题词, 兜底「风景」。
+        $subj = ''
+        try {
+          $geo = ''
+          try { $geo = [string](Get-BwGeoLabel $nameSource) } catch { $geo = '' }
+          $body = ''
+          try { $body = [string](Get-BwSubjectName $nameSource 'nature') } catch { $body = '' }
+          if (-not $body) { $body = Get-BwWallhavenCn $kw }
+          if (-not $body) { $body = '风景' }
+          # 主体句里已经带了国家(如 "瑞士夜色中的银河星空")就不再拼国家, 否则会出
+          # "瑞士瑞士夜色中的银河星空" / "美国·纽约美国纽约的城市天际线航拍" 这种重名。
+          if ($geo) {
+            $g0 = ([string]$geo -split '[·・]')[0]
+            if ($g0 -and ($body -match [regex]::Escape($g0))) { $subj = $body } else { $subj = $geo + $body }
+          } else { $subj = $body }
+        } catch { $subj = '' }
+        if (-not $subj) { $subj = Get-BwWallhavenCn $kw }
+        if (-not $subj) { $subj = '风景' }
+        # 拍摄日: Wallhaven 不给 EXIF 拍摄日, 用上传日(created_at)兜底, 只当文件名日期缀与元数据 date。
+        $shotDay = ''
+        $mm = [regex]::Match([string]$cd.uploaded, '^(\d{4}-\d{2}-\d{2})')
+        if ($mm.Success) { $shotDay = $mm.Groups[1].Value } else { $shotDay = (Get-Date -Format 'yyyy-MM-dd') }
+        $path = Join-Path $dir (Get-BwSrcName $key $token ([string]$cd.title) ([string]$cd.url) $subj $shotDay)
+        $m = @{ date=$shotDay; shot_date=$shotDay; added_date=(Get-Date -Format 'yyyy-MM-dd');
+                title=[string]$cd.title; copyright='Wallhaven'; author=''; camera='';
+                origname=[string]$cd.title; desc=[string]$cd.tags; cats='';
+                gps=''; expo=''; uploaded=[string]$cd.uploaded;
+                zhname=$subj; zhdesc=''; caption_version='2'; honor='';
+                source_type=[string]$def.Name; source_url=[string]$cd.url; source_link=[string]$cd.link }
+        $got = Save-BwFile -urls @([string]$cd.url) -path $path -meta $m -MaxBytes $global:BWSrcMaxBytes `
+                  -TimeoutSec $toSec -MinWidth ([int]$gate.MinWidth) -MinAspect ([double]$gate.MinAspect) -MaxAspect ([double]$gate.MaxAspect) -Crop169MinWidth ([int]$gate.Crop169MinWidth)
+        $dlSt = [string]$global:BWLastDlStatus
+        if ($got) {
+          $ok++; $toStreak = 0
+          $out += $path
+          $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+          $seen[[string]$token] = $true
+          $haveKeys[[string]$token] = $true
+          if (-not $Quiet) { Write-Host ('    OK  [' + [string]$def.Name + '] ' + (Split-Path $path -Leaf) + '  ' + (Get-BwImageDim $path)) -ForegroundColor Green }
+        } elseif (@('toosmall','aspect','toobig','blur','phone','scan') -contains $dlSt) {
+          $qskip++; $skip++
+          if (-not $Quiet) { Write-Host ('    跳过 [' + [string]$def.Name + '] ' + $dlSt + ' ' + [string]$cd.title) -ForegroundColor DarkGray }
+        } elseif ($dlSt -eq 'timeout') {
+          $fail++; $toStreak++
+          if ($toStreak -ge 2) {
+            $rec.to_streak = $toStreak
+            $rec.slow_until = $now.AddMinutes($global:BWSrcSlowMinutes).ToString('yyyy-MM-dd HH:mm:ss')
+            Log ([string]$def.Name + ' 连续 ' + $toStreak + ' 张下载超时 -> 本轮不再取它, 退避 ' + $global:BWSrcSlowMinutes + ' 分钟') 'WARN'
+            break
+          }
+        } else { $fail++; $toStreak = 0 }
+        Start-Sleep -Milliseconds 350
+      }
+      $page++
+      if ($page -gt 5) { $page = 1; $ki = ($ki + 1) % $kws.Count }
+    }
+    $rec.kw_i = $ki
+    try { $rec | Add-Member -NotePropertyName wh_page -NotePropertyValue $page -Force } catch {}
+    $rec.to_streak = $toStreak
+    Set-BwSrcMap $rec 'seen' $seenMap $global:BWSrcSeenMax
+    Update-BwFetchStats $rec $ok $skip $fail $tries $true $now | Out-Null
+    Save-BwSrcRecs $all
+    $extra = ''
+    if ($qskip -gt 0) { $extra += ', 画质/比例门槛筛掉 ' + $qskip + ' 张' }
+    if ($deadline) { $extra += ', 到时限收手' }
+    Log ([string]$def.Name + ' 抓取: 新增' + $ok + ' 跳过' + $skip + ' 失败' + $fail + $extra)
+    if (-not $Quiet) { Write-Host ('  完成 [' + [string]$def.Name + ']: 新增 ' + $ok + ', 已存在 ' + $skip + ', 失败 ' + $fail + $extra) }
+    return @($out)
+  } catch {
+    Log ([string]$def.Name + ' 源抓取异常(不影响其它源与换图): ' + $_.Exception.Message) 'WARN'
+    return @($out)
+  }
+}
 function Invoke-BwAllSrcFetch([int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap) {
   $out = @()
   if ($count -le 0) { return $out }
@@ -8526,6 +8846,7 @@ function Get-BwNextWall($s) {
     $mode = Get-BwMode
     $libAll = if ($mode -eq 'commons') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
               elseif ($mode -eq 'picsum') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+              elseif ($mode -eq 'wallhaven') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
               else { @(Get-BwSpotlightAll) }
     $libCount = $libAll.Count
     $recover = ($libCount -eq 0)
@@ -8620,7 +8941,7 @@ function Invoke-BwSwap($s, [DateTime]$now, [string]$why) {
   try {
     $swMode = Get-BwMode
     if ($swMode -ne 'bing') {
-      $swTag = switch ($swMode) { 'focus' {'聚焦库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+      $swTag = switch ($swMode) { 'focus' {'聚焦库'} 'commons' {'万象库'} 'picsum' {'随拍库'} 'wallhaven' {'精选库'} default {'本模式库'} }
       [void](Invoke-BwPoolMaintain $s $swMode $swTag -NoRefill)
     }
   } catch { Log ('换图后图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
@@ -9716,7 +10037,7 @@ function Invoke-BwBackfill($s) {
   # 只属于必应/聚焦模式(那两个池子里有必应图)。万象/随拍模式连定时巡检都不许碰它,
   # 否则人在随拍模式, 后台照样悄悄下几十张必应老图。
   $m0 = Get-BwMode
-  if ($m0 -eq 'commons' -or $m0 -eq 'picsum') { return }
+  if ($m0 -eq 'commons' -or $m0 -eq 'picsum' -or $m0 -eq 'wallhaven') { return }
   if (-not $s) { $s = Get-BwState }
   $c = Get-BwConfig
   $today = Get-Date
@@ -10069,6 +10390,7 @@ function Get-BwSwapLeft($s, $c) {
     $files = @()
     if ($m -eq 'commons') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
     elseif ($m -eq 'picsum') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+    elseif ($m -eq 'wallhaven') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
     elseif ($m -eq 'bing') { $files = @(Get-ChildItem -LiteralPath $c.bing_save_dir -Filter *.jpg -ErrorAction SilentlyContinue) }
     else { $files = @(Get-BwSpotlightAll) }
     $seen = @{}
@@ -10167,6 +10489,7 @@ function Get-BwModePoolFiles([psobject]$c, [string]$mode) {
       'focus'   { $out = @(Get-ChildItem -LiteralPath ([string]$c.spotlight_save_dir) -Filter *.jpg -File -ErrorAction SilentlyContinue) }
       'commons' { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
       'picsum'  { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+      'wallhaven' { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
     }
   } catch {}
   return $out
@@ -10185,6 +10508,7 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     'bing'    { $seenDir = Join-Path ([string]$c.bing_save_dir) '已看过' }
     'commons' { $seenDir = Join-Path (Get-BwSrcDir $c 'commons') '已看过' }
     'picsum'  { $seenDir = Join-Path (Get-BwSrcDir $c 'picsum') '已看过' }
+    'wallhaven' { $seenDir = Join-Path (Get-BwSrcDir $c 'wallhaven') '已看过' }
   }
   if ($seenDir -and (Test-Path -LiteralPath $seenDir)) {
     try {
@@ -10200,13 +10524,14 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     'bing'    { $ownDirs = @([string]$c.bing_save_dir) }
     'commons' { $ownDirs = @((Get-BwSrcDir $c 'commons')) }
     'picsum'  { $ownDirs = @((Get-BwSrcDir $c 'picsum')) }
+    'wallhaven' { $ownDirs = @((Get-BwSrcDir $c 'wallhaven')) }
   }
   # 2026-12-15 用户「切到聚焦模式后，都在去其它图源借图，而不是下载」：
   # 跨库借图从「随时掺进来」改成**最后一道兜底** —— 先单独跑一遍只看本库(-OwnOnly)，
   # 本库真的一张都挑不出来，才允许并别的库。以前在这里直接并库，靠"本库时间往前挪
   # 30 分钟"当优先，别的库有更久没看的图就照样排前面，用户看到的就是"模式没切、图却是别的源的"。
   if (-not $OwnOnly) {
-    foreach ($mo in @('focus', 'bing', 'commons', 'picsum')) {
+    foreach ($mo in @('focus', 'bing', 'commons', 'picsum', 'wallhaven')) {
       if ($mo -eq $mode) { continue }
       try { $allF += @(Get-BwModePoolFiles $c $mo) } catch { Log ('读其它库失败(跳过): ' + $mo + ' ' + $_.Exception.Message) 'WARN' }
     }
@@ -10326,7 +10651,7 @@ function Invoke-BwOnTimeSwap {
     # 且那个随拍 fallthrough 用的 'snapshot' key 根本不存在(源定义只有 commons/picsum)。
     # Get-BwRotPool 已改为按模式返回各自的库, 这里直接用它, 单一真源。
     $mode = Get-BwMode
-    $tag  = switch ($mode) { 'focus' {'聚焦库'} 'bing' {'必应库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+    $tag  = switch ($mode) { 'focus' {'聚焦库'} 'bing' {'必应库'} 'commons' {'万象库'} 'picsum' {'随拍库'} 'wallhaven' {'精选库'} default {'本模式库'} }
     # 2026-11-29 用户「看过的图片不会清理吗? 不会补图片吗?」：
     # 到点先整理当前模式库 —— 看过的移进本库「已看过」(可还原), 没看过的不足阈值就后台补新图。
     # 整理只动池子, 不占换图节拍; 出错也只记 WARN, 不影响这次换图。
@@ -10421,7 +10746,7 @@ function Invoke-BwOnTimeSwap {
     #   ③ 本模式库一张都挑不出来 → 才跨库借
     # BW_LOCAL_ONLY=1（守护超时后的二次跑）整段跳过，保证那一趟一定不联网。
     if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1')) {
-      $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+      $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
       if ($preTag) {
         $preDebounce = $false
         try {
@@ -10508,7 +10833,7 @@ function Invoke-BwOnTimeSwap {
       $global:BWHardDeadline = $swapT0.AddSeconds(20)
       Log ('准时换图: 开始 -> 模式 ' + $mode + '，本地实在一张都没有，才抓本源(硬截止 20 秒)')
       try {
-        $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+        $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
         if ($ownTag) {
           $lt0 = $null
           try {
@@ -10600,7 +10925,7 @@ function Invoke-BwOnTimeSwap {
     # 2026-12-02 用户「逻辑混乱」：借图只许在本模式库里借，不再跨库串。
     $fbSrcs = @($mode)
     foreach ($fk in $fbSrcs) {
-      $fbName = switch ($fk) { 'focus' {'聚焦'} 'bing' {'必应'} 'commons' {'万象'} 'picsum' {'随拍'} default {[string]$fk} }
+      $fbName = switch ($fk) { 'focus' {'聚焦'} 'bing' {'必应'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {[string]$fk} }
       $fbFiles = @()
       try {
         if ($fk -eq 'bing') { $fbFiles = @(Get-ChildItem -LiteralPath ([string]$c.bing_save_dir) -Filter *.jpg -ErrorAction SilentlyContinue) }
@@ -10644,6 +10969,7 @@ function Invoke-BwOnTimeSwap {
         'bing'    { @([string]$c2.bing_save_dir) }
         'commons' { @((Get-BwSrcDir $c2 'commons')) }
         'picsum'  { @((Get-BwSrcDir $c2 'picsum')) }
+        'wallhaven' { @((Get-BwSrcDir $c2 'wallhaven')) }
         default   { @() }
       }
       $allF = @()
@@ -10756,7 +11082,7 @@ function Invoke-BwCycle {
       if ($c.PSObject.Properties['auto_switch']) { $asw = $c.auto_switch }
       if ($asw -and ([string]$asw.by -eq 'auto') -and ([string]$asw.from) -and ([string]$asw.date -ne $today)) {
         $fromK = [string]$asw.from
-        if (@('focus','bing','commons','picsum') -contains $fromK) {
+        if (@('focus','bing','commons','picsum','wallhaven') -contains $fromK) {
           $rc = Get-Content $global:CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
           $rc | Add-Member -NotePropertyName wallpaper_mode -NotePropertyValue $fromK -Force
           $rc | Add-Member -NotePropertyName bing_only -NotePropertyValue ([bool]($fromK -eq 'bing')) -Force
@@ -10824,7 +11150,7 @@ function Invoke-BwCycle {
     # 否则"独立循环"每天都会被一张必应图打断(用户要求每个源自己轮自己的)。
     # 补漏 Invoke-BwBackfill 照旧跑 —— 它只下载入库, 不切桌面。
     $cycMode = Get-BwMode
-    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
+    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($cycMode -ne 'wallhaven') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
       $meta = $null
       for ($i = 1; $i -le 4; $i++) {
         $meta = Get-BwMeta 0
@@ -11596,6 +11922,7 @@ $global:BwPanelHtml = @'
             <span class="chip lib-chip" data-src="spotlight">聚焦</span>
             <span class="chip lib-chip" data-src="commons">万象</span>
             <span class="chip lib-chip" data-src="picsum">随拍</span>
+            <span class="chip lib-chip" data-src="wallhaven">精选</span>
             <span class="chip lib-chip" data-src="local" id="libLocalChip" style="display:none">本地文件夹</span>
             <button class="btn ghost sm" id="libFav">只看收藏</button>
             <button class="btn ghost sm" id="libOpenDir">打开这个库的文件夹</button>
@@ -11662,6 +11989,7 @@ $global:BwPanelHtml = @'
               <span class="chip" id="modeBing" data-mode="bing" title="只换必应每日一图，一天一张">只换必应</span>
               <span class="chip" id="modeCommons" data-mode="commons" title="只在万象图库里循环">只换万象</span>
               <span class="chip" id="modePicsum" data-mode="picsum" title="只在随拍图库里循环">只换随拍</span>
+              <span class="chip" id="modeWallhaven" data-mode="wallhaven" title="只在精选壁纸图库里循环（Wallhaven 实拍大片）">只换精选</span>
             </div>
           </div>
           <div class="set">
@@ -11769,6 +12097,7 @@ $global:BwPanelHtml = @'
               <div class="capline" id="capRowSpot"><span class="capname">聚焦</span><span class="captrack"><i id="capSpotBar"></i></span><span class="capnum" id="capSpot">—</span></div>
               <div class="capline" id="capRowCommons"><span class="capname">万象</span><span class="captrack"><i id="capCommonsBar"></i></span><span class="capnum" id="capCommons">—</span></div>
               <div class="capline" id="capRowPicsum"><span class="capname">随拍</span><span class="captrack"><i id="capPicsumBar"></i></span><span class="capnum" id="capPicsum">—</span></div>
+              <div class="capline" id="capRowWallhaven"><span class="capname">精选</span><span class="captrack"><i id="capWallhavenBar"></i></span><span class="capnum" id="capWallhaven">—</span></div>
               <div class="capline" id="capRowLocal"><span class="capname">本地</span><span class="captrack"><i id="capLocalBar"></i></span><span class="capnum" id="capLocal">—</span></div>
             </div>
           </div>
@@ -12729,7 +13058,7 @@ function render(s){
              : (mode === "picsum") ? (cnt.picsum || 0)
              : (mode === "bing") ? (cnt.bing || 0)
              : (cnt.spotlight || 0);
-  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库" };
+  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库", wallhaven:"精选库" };
   setText("nextSub", "每 " + fmtCycle(cycMin) + " · 图库 " + libNum + " 张 · 收藏"
     + (s.favCount || 0) + " 张" + (s.local && s.local.count ? (" · 本地 " + s.local.count + " 张") : ""));
 
@@ -12835,9 +13164,10 @@ function render(s){
   var capFallback = (cfg.lib_cap == null ? 200 : cfg.lib_cap);
   capLine("capCommonsBar", "capCommons", cnt.commons, (sc.commons == null ? capFallback : sc.commons), false);
   capLine("capPicsumBar",  "capPicsum",  cnt.picsum,  (sc.picsum  == null ? capFallback : sc.picsum),  false);
+  capLine("capWallhavenBar", "capWallhaven", cnt.wallhaven, (sc.wallhaven == null ? capFallback : sc.wallhaven), false);
   capLine("capLocalBar", "capLocal", local.count, 0, !local.dir);
   /* 当前模式那一行高亮：接替被删掉的「库里有多少」，指明正在轮的是哪个库 */
-  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum" };
+  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum", wallhaven:"capRowWallhaven" };
   for (var ck in capRows) {
     var cel = $(capRows[ck]);
     if (cel) cel.className = "capline" + (ck === mode ? " cur" : "");
@@ -13123,7 +13453,7 @@ function renderHistory(list, curName){
    模式与图库口径对齐 —— 手动切模式、或从图库点一张别的库的图(后端自动归模式),
    图库筛选都跟着切到那个库, 不让"随拍模式里翻着万象的图"这种混搭出现。 */
 function setLibSrcForMode(m){
-  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum" })[m] || m;
+  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum", wallhaven:"wallhaven" })[m] || m;
   var chips = document.querySelectorAll(".lib-chip[data-src]");
   var hit = null;
   Array.prototype.forEach.call(chips, function(c){ if (c.getAttribute("data-src") === want) hit = c; });
@@ -13415,11 +13745,11 @@ function curMode(){
   var cfg = (S && S.cfg) || {};
   if (cfg.wallpaper_mode){
     var m = ("" + cfg.wallpaper_mode).toLowerCase();
-    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum") return m;
+    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum" || m === "wallhaven") return m;
   }
   return cfg.bing_only ? "bing" : "focus";
 }
-var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍" };
+var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍", wallhaven:"只换精选" };
 /* 更换模式: 切过去后端会清空旧队列、按新模式重洗, 并当场换一张 */
 function setMode(m){
   var cur = curMode();
@@ -13436,7 +13766,7 @@ function setMode(m){
     });
   });
 }
-["focus","bing","commons","picsum"].forEach(function(m){
+["focus","bing","commons","picsum","wallhaven"].forEach(function(m){
   var el = $("mode" + m.charAt(0).toUpperCase() + m.slice(1));
   if (el) el.addEventListener("click", function(){ setMode(m); });
 });
@@ -14463,7 +14793,7 @@ function Get-BwPanelGalleryItems {
                '&v=' + [string]$it.File.LastWriteTimeUtc.Ticks)
     }
     # 只有万象/随拍带中文译名; 必应/聚焦/本地不读文件头, 免得每次翻页白读 48 x 64KB。
-    if (([string]$it.Src -eq 'commons') -or ([string]$it.Src -eq 'picsum')) {
+    if (([string]$it.Src -eq 'commons') -or ([string]$it.Src -eq 'picsum') -or ([string]$it.Src -eq 'wallhaven')) {
       try { $row['display'] = Get-BwDisplayMeta ([string]$it.File.FullName) } catch { $row['display'] = '' }
     }
     if ($WithPath) { $row['path'] = [string]$it.File.FullName }
@@ -14659,6 +14989,7 @@ function Get-BwPanelCredits([string]$src) {
     'spotlight' { $dir = [string]$c.spotlight_save_dir }
     'commons'   { $dir = Get-BwSrcDir $c 'commons' }
     'picsum'    { $dir = Get-BwSrcDir $c 'picsum' }
+    'wallhaven' { $dir = Get-BwSrcDir $c 'wallhaven' }
   }
   $rows = @()
   if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $rows }
@@ -14678,7 +15009,7 @@ function Get-BwPanelCredits([string]$src) {
       $bits = @($cp -split '\s+·\s+')
       $sd = [string]$m.shot_date
       if ($sd -match '^\d{4}-\d{2}-\d{2}') { $shot = $sd.Substring(0, 10) }
-      if (($sl -eq 'commons') -or ($sl -eq 'picsum')) {
+      if (($sl -eq 'commons') -or ($sl -eq 'picsum') -or ($sl -eq 'wallhaven')) {
         if ($bits.Count -ge 2) { $lic = [string]$bits[0] }
         $author = [string]$m.author
         if (-not $author -and $bits.Count -ge 3) { $author = [string]$bits[1] }
@@ -15509,7 +15840,7 @@ function Get-BwPanelIndex {
     if ($i -lt $counts.Count) { $counts[$i] = $n }
     $i++
   }
-  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4] }
+  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4]; Wallhaven = [int]$counts[5] }
   $global:BwPanelIdxCache = $idx
   $global:BwPanelIdxAt = [DateTime]::UtcNow
   return $idx
@@ -15565,7 +15896,8 @@ function Get-BwPanelState {
                    'art_fit_mode','desktop_shortcut','pause_fullscreen','pause_battery',
                    'lib_cap','bing_cap','spotlight_per_cycle',
                    'fetch_round_cap','fetch_day_cap','recycle_min_days','src_timeout_sec','bing_only',
-                   'wallpaper_mode','local_src_dir','mix_pool','gallery_density')) {
+                   'wallpaper_mode','local_src_dir','mix_pool','gallery_density',
+                   'src_wallhaven_on','src_wallhaven_dir','src_wallhaven_cap')) {
     $v = $null
     try { if ($c.PSObject.Properties[$k]) { $v = $c.PSObject.Properties[$k].Value } } catch {}
     $cfg[$k] = $v
@@ -15626,7 +15958,7 @@ function Get-BwPanelState {
     $sm = $idx['Src']
     if ($sm) { $src = [string]$sm[[string]$p.ToLower()] }
     $histOut += [PSCustomObject]@{ name = $nm; path = $p; at = $at; src = $src; display = '' }
-    if (($src -eq 'commons') -or ($src -eq 'picsum')) {
+    if (($src -eq 'commons') -or ($src -eq 'picsum') -or ($src -eq 'wallhaven')) {
       try { $histOut[-1].display = Get-BwDisplayMeta $p } catch {}
     }
     $n++
@@ -15642,7 +15974,7 @@ function Get-BwPanelState {
       $fsrc = ''
       $fsm = $idx['Src']
       if ($fsm -and $p) { $fsrc = [string]$fsm[[string]$p.ToLower()] }
-      if (($fsrc -eq 'commons') -or ($fsrc -eq 'picsum')) { $favD = Get-BwDisplayMeta $p }
+      if (($fsrc -eq 'commons') -or ($fsrc -eq 'picsum') -or ($fsrc -eq 'wallhaven')) { $favD = Get-BwDisplayMeta $p }
     } catch {}
     $favOut += [PSCustomObject]@{ name = [string]$x; path = $p; display = $favD }
     $n++
@@ -15710,7 +16042,8 @@ function Get-BwPanelState {
         [PSCustomObject]@{ K = 'focus';   D = [string]$c.spotlight_save_dir },
         [PSCustomObject]@{ K = 'bing';    D = [string]$c.bing_save_dir },
         [PSCustomObject]@{ K = 'commons'; D = [string](Get-BwSrcDir $c 'commons') },
-        [PSCustomObject]@{ K = 'picsum';  D = [string](Get-BwSrcDir $c 'picsum') }
+        [PSCustomObject]@{ K = 'picsum';  D = [string](Get-BwSrcDir $c 'picsum') },
+        [PSCustomObject]@{ K = 'wallhaven'; D = [string](Get-BwSrcDir $c 'wallhaven') }
       )
       foreach ($mm in $srcMap) {
         if ($mm.D) {
@@ -15722,7 +16055,7 @@ function Get-BwPanelState {
   } catch { $curSrc = '' }
   # 独立模式: 源池那一行要说自己那个库, 别报聚焦源池的"还有新图/老图循环"。
   $psMode = Get-BwMode
-  if ($psMode -eq 'commons' -or $psMode -eq 'picsum') {
+  if ($psMode -eq 'commons' -or $psMode -eq 'picsum' -or $psMode -eq 'wallhaven') {
     try {
       $sd = Get-BwSrcDef $psMode
       $sn = @(Get-BwSrcFiles (Get-BwSrcDir $c $psMode)).Count
@@ -15769,16 +16102,18 @@ function Get-BwPanelState {
   $localDir = ''; $localCount = 0
   try { $localDir = Get-BwLocalDir $c; if ($idx) { $localCount = [int]$idx['Local'] } elseif ($localDir) { $localCount = @(Get-BwLocalFiles $c).Count } } catch { $localDir = ''; $localCount = 0 }
   # 2026-10-24: 张数直接用上面那份索引的统计, 不再对每个目录重列一遍
-  $bingCount = 0; $spotCount = 0; $commonsCount = 0; $picsumCount = 0
+  $bingCount = 0; $spotCount = 0; $commonsCount = 0; $picsumCount = 0; $wallhavenCount = 0
   if ($idx) {
     $bingCount = [int]$idx['Bing']; $spotCount = [int]$idx['Spotlight']
     $commonsCount = [int]$idx['Commons']; $picsumCount = [int]$idx['Picsum']
+    try { $wallhavenCount = [int]$idx['Wallhaven'] } catch { $wallhavenCount = 0 }
   }
   # 两个新图源的库容上限: 2026-11-06 起统一跟随「图库上限」(lib_cap), 与聚焦同口径。
   # 回给面板画库容条, 免得前端拿不到配置就一律显示成"不限"。
-  $capCommons = 200; $capPicsum = 200
+  $capCommons = 200; $capPicsum = 200; $capWallhaven = 200
   try { $capCommons = [int](Get-BwSrcCap $c 'commons') } catch {}
   try { $capPicsum  = [int](Get-BwSrcCap $c 'picsum')  } catch {}
+  try { $capWallhaven = [int](Get-BwSrcCap $c 'wallhaven') } catch {}
 
   # 2026-10-25: 「还原我原来的填充方式」要在面板上有个入口, 所以把原值记录也回给页面。
   # 只回"有没有记录 + 一句人话", 注册表原值本身留在 config.json 里不外传。
@@ -15792,7 +16127,7 @@ function Get-BwPanelState {
   # 2026-11-16 用户「该有的图片信息一样不能少」: 自动换源后模式可能还写着聚焦,
   # 但当前这张确实是万象/随拍的图 —— 按**实际来源**($curSrc) 也放开, 否则作者/机型/位置全空。
   $credit = [ordered]@{ author = ''; shot = ''; lic = ''; link = ''; cam = ''; origname = ''; desc = ''; cats = ''; gps = ''; place = ''; expo = ''; uploaded = ''; zhname = ''; zhdesc = ''; caption_version = ''; honor = '' }
-  $isRichSrc = ($psMode -eq 'commons') -or ($psMode -eq 'picsum') -or ($curSrc -eq 'commons') -or ($curSrc -eq 'picsum')
+  $isRichSrc = ($psMode -eq 'commons') -or ($psMode -eq 'picsum') -or ($psMode -eq 'wallhaven') -or ($curSrc -eq 'commons') -or ($curSrc -eq 'picsum') -or ($curSrc -eq 'wallhaven')
   if ($isRichSrc) {
     try {
       if ($lastWall -and (Test-Path -LiteralPath $lastWall)) {
@@ -15892,8 +16227,8 @@ function Get-BwPanelState {
     local       = [ordered]@{ dir = $localDir; count = $localCount }
     auto        = [ordered]@{ startup = $autoOn; daemon = $daemonOn; dlTotal = $dlTotal; strangers = $strangers }
     desktop     = [ordered]@{ on = $deskOn; exists = $deskExists; path = $deskPath }
-    counts      = [ordered]@{ bing = $bingCount; spotlight = $spotCount; commons = $commonsCount; picsum = $picsumCount }
-    srcCaps     = [ordered]@{ commons = $capCommons; picsum = $capPicsum }
+    counts      = [ordered]@{ bing = $bingCount; spotlight = $spotCount; commons = $commonsCount; picsum = $picsumCount; wallhaven = $wallhavenCount }
+    srcCaps     = [ordered]@{ commons = $capCommons; picsum = $capPicsum; wallhaven = $capWallhaven }
     log         = $logTail
     # 2026-11-09 「当前图片名字和图库里的名字怎么不一样」: 图库是前端一次性加载的快照,
     # 主页每次 refresh 都实时重算名字。把白名单改动时刻下发, 前端据此让过期快照重拉。
@@ -15951,7 +16286,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
     # 四个轮换模式。bing_only 是老字段, 后台/前端还有多处直接读它(24 小时节奏钉住、
     # tick、最近换过筛选), 这里一并写成同一口径, 免得两份状态打架。
     $v2 = ([string]$value).Trim().ToLower()
-    if (@('focus','bing','commons','picsum') -notcontains $v2) { throw ('轮换模式不支持: ' + $v2) }
+    if (@('focus','bing','commons','picsum','wallhaven') -notcontains $v2) { throw ('轮换模式不支持: ' + $v2) }
     $c | Add-Member -NotePropertyName wallpaper_mode -NotePropertyValue $v2 -Force
     $c | Add-Member -NotePropertyName bing_only -NotePropertyValue ([bool]($v2 -eq 'bing')) -Force
     # 2026-11-16 用户「如果是手动切换的，说明是用户的意愿，按用户来」：
@@ -16080,7 +16415,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
     } catch {}
     # 切到独立模式时立刻安排后台攒几张备用图: 维基单张要 8~30 秒,
     # 全放在换图那一刻干等用户体验很差。延迟 20 秒起步, 避开上面那次「当场换一张」。
-    if ($newMode -eq 'commons' -or $newMode -eq 'picsum') {
+    if ($newMode -eq 'commons' -or $newMode -eq 'picsum' -or $newMode -eq 'wallhaven') {
       try { Remove-Item -LiteralPath (Join-Path $global:BWRoot 'backfill.lock') -Force -ErrorAction SilentlyContinue } catch {}
       try {
         $coreFile = Join-Path $global:BWRoot 'core.ps1'
@@ -16551,7 +16886,7 @@ function Invoke-BwPanelBingNow {
 function Invoke-BwPanelNormalNow {
   $s = Get-BwState
   $m = Get-BwMode
-  $nm = @{ focus='聚焦'; bing='必应'; commons='万象'; picsum='随拍' }[$m]
+  $nm = @{ focus='聚焦'; bing='必应'; commons='万象'; picsum='随拍'; wallhaven='精选' }[$m]
   if (-not $nm) { $nm = '聚焦' }
   $ok = Invoke-BwSwap $s (Get-Date) ('面板: 切到 ' + $nm + ' 模式, 当场换一张')
   Save-BwStateKeepFav $s
