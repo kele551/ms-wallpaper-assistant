@@ -332,6 +332,11 @@
      和下方图库 .gallery 的格子同一量级，按钮排得下、文字比例也就顺了。 */
   .thumbs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-2)}
   .gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:var(--sp-2)}
+/* 2026-12-18 (GitHub #11 「图太小、想一行三张」): 图库密度两档。
+   standard 就是上面这条(152px 自适应, 屏越宽一行越多 —— 正是"收藏前看不清"的来源);
+   large 一行 3~4 张, 格子宽了按钮排得下, 顺便让三个按钮常显, 看中就点、不用再点开原图。 */
+.gallery.large{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}
+.gallery.large .tile-acts{opacity:1;transform:none}
   .tile{position:relative;margin:0;aspect-ratio:16/10;border-radius:var(--r-btn);overflow:hidden;
         border:1px solid var(--line);background:var(--bg-1);cursor:default;padding:0;
         transition:border-color 300ms cubic-bezier(0.22,1,0.36,1),transform 300ms cubic-bezier(0.22,1,0.36,1)}
@@ -670,6 +675,17 @@
           <div class="set">
             <div class="txt"><b>只在收藏里轮换</b><span>只挑你收藏过的图来换</span></div>
             <div class="ctl"><button class="sw" id="swFav" aria-label="只在收藏里轮换"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>跨库打散轮换</b><span>关 = 本库用尽才串别的库；开 = 收藏、必应、各图源混在一起随机</span></div>
+            <div class="ctl"><button class="sw" id="swMix" aria-label="跨库打散轮换"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>图库密度</b><span>大图一行三到四张，缩略图按钮常显</span></div>
+            <div class="ctl">
+              <span class="chip" id="denStd" data-den="standard" title="每格 152px，屏越宽一行越多（现状）">标准</span>
+              <span class="chip" id="denLarge" data-den="large" title="每格 300px，1080p 一行 3～4 张">大图</span>
+            </div>
           </div>
           <div class="set col">
             <div class="txt"><b>更换模式</b><span id="modeHint">—</span></div>
@@ -1752,6 +1768,13 @@ function render(s){
   /* 开关类 */
   $("swAuto").className = "sw" + (cfg.auto_fetch === false ? "" : " on");
   $("swFav").className = "sw" + (cfg.fav_only ? " on" : "");
+  /* 2026-12-18 (GitHub #10 / #11): 跨库打散开关 + 图库密度档位 */
+  if ($("swMix")) { $("swMix").className = "sw" + (cfg.mix_pool ? " on" : ""); }
+  applyDensity(cfg.gallery_density);
+  ["standard", "large"].forEach(function (d) {
+    var el = $("den" + (d === "large" ? "Large" : "Std"));
+    if (el) el.classList.toggle("on", (cfg.gallery_density || "standard") === d);
+  });
   $("swFit").className = "sw" + (cfg.art_fit_mode === "off" ? "" : " on");
   /* 2026-12-15: 这两个开关默认开, 只有明确写 off 才算关 */
   if ($("swPauseFull")) { $("swPauseFull").className = "sw" + (cfg.pause_fullscreen === "off" ? "" : " on"); }
@@ -2328,6 +2351,8 @@ function bindSw(id, key, getVal){
 }
 bindSw("swAuto", "auto_fetch", function(){ return S && S.cfg && S.cfg.auto_fetch === false ? "true" : "false"; });
 bindSw("swFav", "fav_only", function(){ return S && S.cfg && S.cfg.fav_only ? "false" : "true"; });
+/* 2026-12-18: 跨库打散(收藏 + 必应 + 各图源混着随机轮), 当前是关就写成开, 反之写关 */
+bindSw("swMix", "mix_pool", function(){ return S && S.cfg && S.cfg.mix_pool ? "false" : "true"; });
 bindSw("swFit", "art_fit_mode", function(){ return S && S.cfg && S.cfg.art_fit_mode === "off" ? "on" : "off"; });
 /* 2026-12-15: 全屏 / 电池两条省资源开关, 与上面的写法一致: 当前不是 off 就写成 off */
 bindSw("swPauseFull", "pause_fullscreen", function(){ return S && S.cfg && S.cfg.pause_fullscreen === "off" ? "on" : "off"; });
@@ -2447,6 +2472,28 @@ function setMode(m){
   var el = $("mode" + m.charAt(0).toUpperCase() + m.slice(1));
   if (el) el.addEventListener("click", function(){ setMode(m); });
 });
+
+/* 2026-12-18 (GitHub #11): 图库密度。只切 #lib 上的 class —— 不动数据、不重拉列表、不碰换图。 */
+function applyDensity(v){
+  var box = $("lib");
+  if (!box) return;
+  box.classList.toggle("large", ("" + (v || "standard")).toLowerCase() === "large");
+}
+function setDensity(d){
+  run(function(){
+    return api("set", { key: "gallery_density", value: d }).then(function(){
+      if (S && S.cfg) S.cfg.gallery_density = d;
+      applyDensity(d);
+      ["standard","large"].forEach(function(x){
+        var el = $("den" + (x === "large" ? "Large" : "Std"));
+        if (el) el.classList.toggle("on", x === d);
+      });
+      toast(d === "large" ? "图库换成大图，一行三四张" : "图库换回标准密度");
+    });
+  });
+}
+$("denStd").addEventListener("click", function(){ setDensity("standard"); });
+$("denLarge").addEventListener("click", function(){ setDensity("large"); });
 
 /* 补货 / 补齐 / 重置 / 换位置 */
 function startJob(name, arg, tip){
