@@ -1145,15 +1145,19 @@ function Test-BwIsLoopbackHttp([string]$url) {
   return ([string]$url) -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?($|/)'
 }
 # 升级请求一律直连(不绕本机代理: 本机代理可能正是狐径, 而 Gitee 本来就直连更快)
-# 系统代理对象(进程内缓存)。2026-12-18 Wallhaven 用: 该站国内直连超时, 只能经 v2rayN 的
+# 系统代理对象(进程内缓存 60 秒)。2026-12-18 Wallhaven 用: 该站国内直连超时, 只能经 v2rayN 的
 # HTTP 入站(127.0.0.1:10828)出去。实测 PS 5.1 下 GetSystemWebProxy() 返回的对象一握手就挂,
 # 显式 New-Object System.Net.WebProxy('http://127.0.0.1:10828') 才 200, 所以从注册表自己读地址来建。
 # 代理关着 / 读不到 -> 返回 $null, 调用方按直连处理(该源抓不到, 但不影响其它源)。
+# 2026-12-18 晚: 原来只读一次就永久记住 —— 开机时代理没开, 之后开起来也不认, 得重启程序。
+# 改成 60 秒 TTL: 开关代理后一分钟内自动跟手, 又不会每个请求都去读注册表。
 $global:BWSysProxyObj = $null
-$global:BWSysProxyRead = $false
+$global:BWSysProxyAt = $null
 function Get-BwSystemProxyObj {
-  if ($global:BWSysProxyRead) { return $global:BWSysProxyObj }
-  $global:BWSysProxyRead = $true
+  $now = Get-Date
+  if ($global:BWSysProxyAt -and (($now - $global:BWSysProxyAt).TotalSeconds -lt 60)) { return $global:BWSysProxyObj }
+  $global:BWSysProxyAt = $now
+  $global:BWSysProxyObj = $null
   try {
     $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
     if ($reg -and ([int]$reg.ProxyEnable -eq 1) -and [string]$reg.ProxyServer) {
@@ -7832,7 +7836,7 @@ function Invoke-BwWallhavenFetch([int]$count, [switch]$Quiet, [switch]$Force, [s
       $cands = @(Get-BwWallhavenCandidates $kw $page)
       if ($cands.Count -le 0) {
         $emptyPages++
-        if ($emptyPages -ge 3) { Log ([string]$def.Name + ' 连续 ' + $emptyPages + ' 页无结果(网络或接口异常, 不影响其它源)') 'WARN'; break }
+        if ($emptyPages -ge 3) { $pxHint = ''; try { if (-not (Get-BwSystemProxyObj)) { $pxHint = '；当前系统代理没开, 这个源要靠代理才连得上' } } catch {}; Log ([string]$def.Name + ' 连续 ' + $emptyPages + ' 页无结果(网络或接口异常, 不影响其它源)' + $pxHint) 'WARN'; break }
         $ki = ($ki + 1) % $kws.Count
         $page = 1
         continue
