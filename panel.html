@@ -563,8 +563,8 @@
             <div class="muted xs" id="heroCredit" style="display:none;padding:0 var(--sp-4) var(--sp-3);line-height:1.6;white-space:normal;overflow-wrap:anywhere"></div>
             <div class="monrow">
               <span class="muted xs lbl">显示器</span>
-              <span class="chip on" id="chipScreen" title="多屏支持暂不做">主屏 —</span>
-              <span class="muted xs" title="多屏支持暂不做">多屏待做</span>
+              <span class="chip on" id="chipScreen" title="主屏分辨率">主屏 —</span>
+              <span class="muted xs" id="chipScreenMore" title="每块显示器都会报出来；选图时每块屏都要合闸，只收裁得不多的">单屏</span>
             </div>
           </div>
 
@@ -817,6 +817,14 @@
             <div class="ctl"><button class="sw" id="swFit" aria-label="小图不放大"></button></div>
           </div>
           <div class="set">
+            <div class="txt"><b>全屏时不换图</b><span>玩游戏 / 看全屏视频 / 投屏在前台时先不动；退出后第一轮立刻补换，不扣库存</span></div>
+            <div class="ctl"><button class="sw" id="swPauseFull" aria-label="全屏时不换图"></button></div>
+          </div>
+          <div class="set">
+            <div class="txt"><b>用电池时不换图</b><span>笔记本拔了电源先不动；插回电源第一轮立刻补换，不扣库存</span></div>
+            <div class="ctl"><button class="sw" id="swPauseBatt" aria-label="用电池时不换图"></button></div>
+          </div>
+          <div class="set">
             <div class="txt"><b>桌面快捷方式</b><span id="deskHint">关掉会删掉那个图标</span></div>
             <div class="ctl"><button class="sw" id="swDesk" aria-label="桌面快捷方式"></button></div>
           </div>
@@ -829,8 +837,8 @@
             <div class="ctl"><span class="chip" id="btnMoveBase">换位置…</span></div>
           </div>
           <div class="set">
-            <div class="txt"><b>显示器</b><span>本轮只按主屏来；多屏支持暂不做</span></div>
-            <div class="ctl"><span class="chip" id="chipScreen2" title="多屏支持暂不做">主屏 —</span></div>
+            <div class="txt"><b>显示器</b><span>选图时每块屏都要合闸，只收裁得不多、铺上去不糊的图</span></div>
+            <div class="ctl"><span class="chip" id="chipScreen2" title="主屏分辨率">主屏 —</span></div>
           </div>
           <!-- 2026-10-25（用户："日志框再往下拉"）：日志能显示几行，取决于左边「桌面」卡多高
                （等高网格）。而「上次换上 / 累计换到桌面」这两个数本来就有、以前哪都没露过
@@ -1667,11 +1675,22 @@ function render(s){
     $("btnOpenImg").style.display = "none";
   }
 
-  /* 显示器: 只显示主屏(多屏本轮不做) */
+  /* 显示器: 2026-12-15 起把每块屏都报出来; 选图按每块屏的宽高比合闸, 不再只认主屏 */
   var scr = s.screen || {};
+  var scrList = s.screens || [];
   var scrTxt = (scr.w && scr.h) ? ("主屏 " + scr.w + "×" + scr.h) : "主屏";
+  if (scrList.length > 1) { scrTxt = scrList.length + " 屏 · " + scrTxt; }
   setText("chipScreen", scrTxt);
   setText("chipScreen2", scrTxt);
+  var scrMore = "单屏";
+  if (scrList.length > 1) {
+    var scrTail = [];
+    for (var _si = 0; _si < scrList.length; _si++) {
+      if (scrList[_si] && !scrList[_si].primary) { scrTail.push(scrList[_si].w + "×" + scrList[_si].h); }
+    }
+    scrMore = scrTail.length ? ("另有 " + scrTail.join(" / ")) : "多屏";
+  }
+  setText("chipScreenMore", scrMore);
   /* 上次换上 / 累计换到桌面：这两个数一直在 state 里，只是以前哪都没露 */
   setText("lastSwapLine", st.lastSwap ? String(st.lastSwap).slice(0, 19) : "还没换过");
   setText("shownNum", (st.shown == null ? "—" : st.shown + " 次"));
@@ -1712,6 +1731,11 @@ function render(s){
   var hint = isBing
     ? "必应模式：每天一张（" + fmtCycle(cycMin) + "）；倒计时由后台按当日图换上时刻给出，切回聚焦模式会还原原来的间隔"
     : "每 " + fmtCycle(cycMin) + " 换一张 · 点一下直接切；滑块到 4 小时，更长用上面的档位";
+  /* 2026-12-15: 全屏程序在前台 / 用电池时后台会按着不换, 这里必须说清,
+     否则用户看到倒计时归零却不动, 只会以为"又坏了"。 */
+  if (s.pause && s.pause.why) {
+    hint = "暂缓换图：" + s.pause.why + "（不扣库存，退出后第一轮立刻补换）· " + hint;
+  }
   setText("cycHint", hint);
   setText("setCycHint", isBing ? "必应模式：明天第一次开机换当天的新图" : "每多少分钟自动换一张");
   /* 2026-11-05 用户定死: 「图库显示的张数应该在哪个模式就显示哪个模式的图片数量」。
@@ -1729,6 +1753,9 @@ function render(s){
   $("swAuto").className = "sw" + (cfg.auto_fetch === false ? "" : " on");
   $("swFav").className = "sw" + (cfg.fav_only ? " on" : "");
   $("swFit").className = "sw" + (cfg.art_fit_mode === "off" ? "" : " on");
+  /* 2026-12-15: 这两个开关默认开, 只有明确写 off 才算关 */
+  if ($("swPauseFull")) { $("swPauseFull").className = "sw" + (cfg.pause_fullscreen === "off" ? "" : " on"); }
+  if ($("swPauseBatt")) { $("swPauseBatt").className = "sw" + (cfg.pause_battery === "off" ? "" : " on"); }
   var dkOn = cfg.desktop_shortcut !== "off";
   var dk = s.desktop || {};
   $("swDesk").className = "sw" + (dkOn ? " on" : "");
@@ -2302,6 +2329,9 @@ function bindSw(id, key, getVal){
 bindSw("swAuto", "auto_fetch", function(){ return S && S.cfg && S.cfg.auto_fetch === false ? "true" : "false"; });
 bindSw("swFav", "fav_only", function(){ return S && S.cfg && S.cfg.fav_only ? "false" : "true"; });
 bindSw("swFit", "art_fit_mode", function(){ return S && S.cfg && S.cfg.art_fit_mode === "off" ? "on" : "off"; });
+/* 2026-12-15: 全屏 / 电池两条省资源开关, 与上面的写法一致: 当前不是 off 就写成 off */
+bindSw("swPauseFull", "pause_fullscreen", function(){ return S && S.cfg && S.cfg.pause_fullscreen === "off" ? "on" : "off"; });
+bindSw("swPauseBatt", "pause_battery", function(){ return S && S.cfg && S.cfg.pause_battery === "off" ? "on" : "off"; });
 
 /* 桌面快捷方式: 真建 / 真删, 所以关之前问一句 */
 $("swDesk").addEventListener("click", function(){

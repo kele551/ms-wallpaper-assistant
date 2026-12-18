@@ -30,7 +30,7 @@ T = os.path.join(HERE, '_t4')
 # 仓库根在模板里用 @ROOT@ 占位, 写出前统一换成实际路径(同 gen_ps_test.py)。
 # 2026-10-25: 这里原本把本机绝对路径直接写死在 PS 里 —— 公开仓库里带上作者机器的目录结构
 # 不合适, 而且换台机器/换个盘必然找不到 core.ps1。以前用占位符时踩过的是 python 源码里
-# 手写双反斜杠(结果 PS 收到的是 `F:\\Harness\\...`), 值由 os.path 给就没这个问题。
+# 手写双反斜杠(结果 PS 收到的是 `F:\\AgentWorkspace\\...`), 值由 os.path 给就没这个问题。
 PS = r'''
 $ErrorActionPreference = 'Stop'
 $T = '@ROOT@\tests\_t4'

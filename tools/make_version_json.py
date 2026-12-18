@@ -120,6 +120,9 @@ def main():
         'scripts': {
             'core.ps1': {'sha256': sha256(os.path.join(REPO, 'core.ps1')), 'url': raw + 'core.ps1'},
             'menu.ps1': {'sha256': sha256(os.path.join(REPO, 'menu.ps1')), 'url': raw + 'menu.ps1'},
+            # 2026-12-13：错误上报模块不再跟着整包走。core.ps1 的升级器已改成按本段键名下发，
+            # 这里多一条它就单独热更（以前写作死名单，这个文件永远停在旧版、一直发 9 字段噪音）。
+            '错误上报.py': {'sha256': sha256(os.path.join(REPO, '错误上报.py')), 'url': raw + '%E9%94%99%E8%AF%AF%E4%B8%8A%E6%8A%A5.py'},
         },
         'launcher': {'sha256': sha256(a.exe), 'url': rel + _ascii_exe_name(ver),
                      'size': os.path.getsize(a.exe)},

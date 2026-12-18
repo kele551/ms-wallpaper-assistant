@@ -65,7 +65,7 @@ GH_REPO = '%s/%s' % (OWNER, REPO)
 # 一律按：① 环境变量 → ② 本机私有配置 ~/.mwa-publish.json → ③ 与机器无关的默认值。
 # 私有配置文件示例（放在用户主目录，文件名前面有个点）：
 #   {"python": "C:\\\\Python313\\\\python.exe", "git_dir": "C:\\\\Program Files\\\\Git\\\\mingw64\\\\bin",
-#    "gh": "F:\\\\Harness\\\\toolchain\\\\gh\\\\bin\\\\gh.exe", "git_proxy": "http://127.0.0.1:8787"}
+#    "gh": "F:\\\\AgentWorkspace\\\\toolchain\\\\gh\\\\bin\\\\gh.exe", "git_proxy": "http://127.0.0.1:8787"}
 _CFG_PATH = Path.home() / '.mwa-publish.json'
 _CFG = {}
 if _CFG_PATH.is_file():
@@ -86,7 +86,7 @@ def _find_git_dir():
     _w = shutil.which('git')
     if _w:
         return str(Path(_w).parent).replace('\\', '/')
-    for _c in (r'F:\Harness\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
+    for _c in (r'F:\AgentWorkspace\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
                r'C:\Program Files\Git\cmd', r'C:\Program Files (x86)\Git\cmd'):
         if Path(_c, 'git.exe').is_file():
             return _c.replace('\\', '/')
@@ -99,11 +99,11 @@ GIT_EXE = (GIT_EXEC_PATH + '/git.exe') if GIT_EXEC_PATH else 'git'
 # GitHub 侧走本机登录态的 gh.exe(2026-10-26 起): 它自己会挑直连/端口, 比手搓 REST 稳,
 # 也不依赖那个从没入库过的 tools/github_push.py。
 GH = (os.environ.get('MWA_GH') or _CFG.get('gh') or shutil.which('gh')
-      or (r'F:\Harness\toolchain\gh\bin\gh.exe' if os.path.exists(r'F:\Harness\toolchain\gh\bin\gh.exe') else 'gh'))  # 2026-11-16: 本机 gh 不在 Path（以前走到 gh release create 就 FileNotFoundError）
+      or (r'F:\AgentWorkspace\toolchain\gh\bin\gh.exe' if os.path.exists(r'F:\AgentWorkspace\toolchain\gh\bin\gh.exe') else 'gh'))  # 2026-11-16: 本机 gh 不在 Path（以前走到 gh release create 就 FileNotFoundError）
 # 【2026-11-25 口径】只发 GitHub；GitCode/AtomGit 纯 Pull 被动镜像，不主动推。
 # GitHub 推送线路：中转优先（_relay_proxy() 自动发现端口）→ 直连 → api.github.com 兜底（见 _push）。
 # git 推送凭据只从本机只读凭据文件取；显式清空系统级 helper，避免残留凭据助手弹框（A 后台推 git 禁弹窗）。
-GIT_CRED = Path(r'F:\Harness\secrets\git-credentials')
+GIT_CRED = Path(r'F:\AgentWorkspace\secrets\git-credentials')
 ZIP_TPL = 'MSWallpaperAssistant-v%s.zip'          # zip 的 ASCII 名不改(仓库英文标识稳定)
 
 
@@ -375,13 +375,13 @@ def _push_github_via_api(ref):
     （代理隧道没建起来）」。也就是 git 传输线本身被掐，换端口/换代理都救不了，
     而 api.github.com 只有 159 ms。
 
-    F:\\Harness\\tools\\github_push_exact.py 不是"复刻"：它按树逐文件补 blob、断言新
+    F:\\AgentWorkspace\\tools\\github_push_exact.py 不是"复刻"：它按树逐文件补 blob、断言新
     tree sha == 本地 HEAD^{tree}，再用本地 author/committer/时间发 commit 并快进 ref，
     所以远端 commit sha 与本地完全相同，不制造两平台 head 分歧。
     """
-    tool = r'F:\Harness\tools\github_push_exact.py'
+    tool = r'F:\AgentWorkspace\tools\github_push_exact.py'
     if not os.path.exists(tool):
-        print('   没有 F:\\Harness\\tools\\github_push_exact.py，无法走 API 通道')
+        print('   没有 F:\\AgentWorkspace\\tools\\github_push_exact.py，无法走 API 通道')
         return False
     # 按 URL 找 GitHub remote（不按名字写死）。
     gh_name = next((r for r in remotes_by_host()), None)
@@ -401,9 +401,9 @@ def _push_github_via_api(ref):
     except Exception:
         kind = ''
     if kind == 'tag':
-        tool = r'F:\Harness\tools\github_push_tag_exact.py'
+        tool = r'F:\AgentWorkspace\tools\github_push_tag_exact.py'
         if not os.path.exists(tool):
-            print('   没有 F:\\Harness\\tools\\github_push_tag_exact.py，无法按 tag 走 API 通道')
+            print('   没有 F:\\AgentWorkspace\\tools\\github_push_tag_exact.py，无法按 tag 走 API 通道')
             return False
         # annotated tag 对象在远端必须指向一个已存在的 commit；commit 随 main 最后推，
         # 此刻还没上 GitHub，直接建 tag 对象会 422 "Could not verify object"。
@@ -412,7 +412,7 @@ def _push_github_via_api(ref):
         # 升级源生效顺序不变。
         head = _git_raw(['git', 'rev-parse', 'HEAD'])[1].split()[-1]
         print('   先把 commit %s… 经 API 送到 main（tag 对象的依赖）' % head[:10])
-        push_tool = r'F:\Harness\tools\github_push_exact.py'
+        push_tool = r'F:\AgentWorkspace\tools\github_push_exact.py'
         if os.path.exists(push_tool):
             pc = subprocess.run([sys.executable, push_tool, '--dir', root, '--repo', repo,
                                  '--branch', BRANCH], capture_output=True)
@@ -1192,7 +1192,7 @@ def cmd_doctor():
         return gh_token()[:8] + '…（%s）' % os.path.basename(exe)
 
     def _key():
-        p = os.environ.get('MWA_ED25519_KEY') or r'F:\Harness\secrets\raw\mwa-ed25519.key'
+        p = os.environ.get('MWA_ED25519_KEY') or r'F:\AgentWorkspace\secrets\raw\mwa-ed25519.key'
         if not os.path.isfile(p):
             raise RuntimeError('签名钥匙不在 %s' % p)
         return '就位'

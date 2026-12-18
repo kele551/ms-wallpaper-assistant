@@ -65,6 +65,9 @@ _MARK_TMPL = '运行标记-%s.json'
 _CAP_NAME = '上报能力.json'
 _SWITCH_NAME = '远端开关.json'
 
+# 会话心跳的四个事件名。旧库降级后九字段里没有 kind，只能靠事件名兜底识别；
+# 老版本积压在 上报队列-<role>.jsonl 里的条目也是靠这一条拦住（2026-12-17）。
+_SESSION_EVENTS = ('退出:正常', '退出:异常', '上次关机未收尾', '上次未正常收尾')
 _EVENT_TTL = 60          # 同指纹 60 秒内只发一条
 _RATE_MAX = 10           # 全局每分钟最多 10 条
 _QUEUE_MAX = 50
@@ -302,20 +305,51 @@ def _save_queue():
     _wjson(_QUEUE_NAME, data[-_QUEUE_MAX:])
 
 
-def _enqueue(row, delay=0):
+def _is_session(item, row):
+    """一条队列条目是不是会话心跳。
+
+    优先用入队的 meta kind；缺 meta 时看未裁剪的 kind；两者都没有（老版本积压
+    在盘上队列里的九字段条目）才按事件名认。
+    """
+    k = (item or {}).get('kind') or (row or {}).get('kind')
+    if k:
+        return k == 'session'
+    return (row or {}).get('event') in _SESSION_EVENTS
+
+
+def _enqueue(row, delay=0, kind=''):
+    """kind 只在内存里当元数据用，绝不发给服务端。
+
+    2026-12-17 踩到的坑：旧库降级时 row 会被裁成 v1 九字段，kind 已被裁掉，
+    worker 里再按 row.get('kind')=='session' 判断永远不成立，会话心跳就带着
+    空 fingerprint / 空 severity 发出去，服务端 kind 落到默认值 error —— 每天
+    上百条假错误。所以判断依据要在入队时单独留一份。
+    """
     global _queue
     with _lock:
-        _queue.append({'row': row, 'tries': 0, 'next': time.time() + delay})
+        item = {'row': row, 'tries': 0, 'next': time.time() + delay}
+        if kind:
+            item['kind'] = kind
+        _queue.append(item)
         if len(_queue) > _QUEUE_MAX:
             del _queue[:len(_queue) - _QUEUE_MAX]
     _ensure_worker()
 
 
+def _missing_col(detail):
+    """从 PostgREST 的 400 里抠出到底哪个列不存在（拿不到就空串）。"""
+    m = re.search(r"['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s+column", detail or '')
+    if m:
+        return m.group(1)
+    m = re.search(r'column\s+["\']?([A-Za-z_][A-Za-z0-9_]*)', detail or '')
+    return m.group(1) if m else ''
+
+
 def _send(row):
-    """发一条。返回 (ok, msg, 缺列)。缺列说明服务端还是 v1 结构。"""
+    """发一条。返回 (ok, msg, 缺列, 服务端原话)。缺列说明服务端少列。"""
     cfg = _load(_base, _cache_dir)
     if not cfg:
-        return False, '用户已关闭上报', False
+        return False, '用户已关闭上报', False, ''
     body = json.dumps(row, ensure_ascii=False).encode('utf-8')
     import urllib.request
     import urllib.error
@@ -331,7 +365,7 @@ def _send(row):
     try:
         with urllib.request.urlopen(req, timeout=8) as r:
             code = r.getcode()
-        return 200 <= code < 300, 'HTTP %d' % code, False
+        return 200 <= code < 300, 'HTTP %d' % code, False, ''
     except urllib.error.HTTPError as e:
         detail = ''
         try:
@@ -339,9 +373,9 @@ def _send(row):
         except Exception:
             pass
         missing = ('PGRST204' in detail) or ('column' in detail and 'does not exist' in detail)
-        return False, 'HTTP %d%s' % (e.code, ' 缺列' if missing else ''), missing
+        return False, 'HTTP %d%s' % (e.code, ' 缺列' if missing else ''), missing, detail
     except Exception as e:
-        return False, '上报失败(已忽略): %s' % type(e).__name__, False
+        return False, '上报失败(已忽略): %s' % type(e).__name__, False, ''
 
 
 def _worker_loop():
@@ -367,19 +401,36 @@ def _worker_loop():
                 time.sleep(1.0)
                 continue
             _rate['n'] += 1
-        row = item['row']
-        # 旧库降级：只留 v1 字段
+        raw = item['row']
+        # 旧库降级：只留 v1 字段。会话心跳（关机/正常退出/未正常收尾）在旧库里会变成
+        # 一条看不出是会话的 error 行，只会把错误榜灌满，旧库直接不发。
         if _schema_v2 is False:
-            row = {k: v for k, v in row.items() if k in _FIELDS_V1}
-        ok, msg, missing = _send(row)
+            if _is_session(item, raw):
+                continue
+            row = {k: v for k, v in raw.items() if k in _FIELDS_V1}
+        else:
+            row = dict(raw)
+        ok, msg, missing, detail = _send(row)
         if missing and _schema_v2 is not False:
+            col = _missing_col(detail)
+            # 只差诊断扩展列（diag_*）时，v2 核心列其实都在 —— 去掉这几列照发，
+            # 绝不因为库里没建 diag_* 就把整台机器永久降级成 9 字段（那样指纹/kind 全丢）。
+            if col.startswith('diag_') or ('diag' in detail and col):
+                item['row'] = {k: v for k, v in raw.items() if not k.startswith('diag_')}
+                item['tries'] += 1
+                item['next'] = time.time() + 2
+                with _lock:
+                    _queue.append(item)
+                continue
             _set_capability(False)
-            item['row'] = {k: v for k, v in item['row'].items() if k in _FIELDS_V1}
+            item['row'] = {k: v for k, v in raw.items() if k in _FIELDS_V1}
             item['tries'] += 1
             item['next'] = time.time() + 2
             with _lock:
                 _queue.append(item)
             continue
+        if ok and _schema_v2 is None and ('kind' in row):
+            _set_capability(True)
         if ok:
             with _lock:
                 _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}
@@ -524,7 +575,13 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
         with _lock:
             _preview = row
         _wjson(_PREVIEW_NAME, row)
-        _enqueue(row)
+        # 旧库降级：会话心跳只发 v2（session/severity/session_id 都在 v2 里）。
+        # 降级后九字段发出去会变成一条空字段 error 行，只灌噪声 —— 直接不发。
+        if _schema_v2 is False and str(kind or 'error') == 'session':
+            with _lock:
+                _last = {'ok': None, 'msg': '旧库不发会话心跳', 'ts': int(time.time())}
+            return False
+        _enqueue(row, kind=str(kind or 'error'))
         return True
     except Exception as e:
         with _lock:
@@ -732,6 +789,8 @@ def _flush(budget=4.0):
             known = set(x.get('row', {}).get('report_id') for x in _queue)
             for x in rows:
                 if isinstance(x, dict) and isinstance(x.get('row'), dict):
+                    if _schema_v2 is False and _is_session(x, x['row']):
+                        continue      # 老版本积压的会话心跳，旧库降级时不许再发
                     if x['row'].get('report_id') not in known:
                         x['next'] = 0
                         with _lock:
@@ -749,13 +808,27 @@ def _flush(budget=4.0):
             break
         row = item.get('row') or {}
         if _schema_v2 is False:
+            if _is_session(item, row):
+                continue
             row = {k: v for k, v in row.items() if k in _FIELDS_V1}
         try:
-            ok, msg, missing = _send(row)
+            ok, msg, missing, detail = _send(row)
         except Exception as e:
-            ok, msg, missing = False, '上报失败(已忽略): %s' % type(e).__name__, False
+            ok, msg, missing, detail = False, '上报失败(已忽略): %s' % type(e).__name__, False, ''
         if missing:
+            col = _missing_col(detail)
+            if (col.startswith('diag_') or 'diag' in detail) and col:
+                item['row'] = {k: v for k, v in (item.get('row') or {}).items()
+                               if not k.startswith('diag_')}
+                item['tries'] = int(item.get('tries', 0)) + 1
+                if item['tries'] <= len(_BACKOFF):
+                    item['next'] = time.time() + _BACKOFF[min(item['tries'] - 1, len(_BACKOFF) - 1)]
+                    with _lock:
+                        _queue.append(item)
+                continue
             _set_capability(False)
+        if ok and _schema_v2 is None and ('kind' in row):
+            _set_capability(True)
         if ok:
             with _lock:
                 _last = {'ok': True, 'msg': msg, 'ts': int(time.time())}

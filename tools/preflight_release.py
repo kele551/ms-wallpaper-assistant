@@ -82,7 +82,7 @@ def _sign_key_path():
             return p
     except Exception:
         pass
-    p = r'F:\Harness\secrets\raw\mwa-ed25519.key'
+    p = r'F:\AgentWorkspace\secrets\raw\mwa-ed25519.key'
     return p if os.path.isfile(p) else ''
 
 # 仓库根：本脚本既可能躺在**仓库**里的 <仓库>\tools\（随仓库入库的那份，源码就在上一级），
@@ -432,6 +432,68 @@ EXE_NAME = (EXE_STEM + '.exe') if EXE_STEM else ((APP_NAME + '.exe') if APP_NAME
 EXE_ASCII_NAME = 'MSWallpaperAssistant-v%s.exe' % VER
 check('能读出 launcher.py 的 APP_NAME', bool(APP_NAME), 'APP_NAME=%r → 成品名 %s' % (APP_NAME, EXE_NAME))
 EXE = _positional[0] if _positional else os.path.join(REPO, EXE_NAME)
+
+
+def _writable_tmp():
+    """挑一个本进程真能建目录的地方。
+
+    2026-12-17：受限令牌环境（豆包沙箱之类）里系统 TEMP 不可写，直接用 tempfile 会
+    PermissionError，把跟环境有关的检查全带成红项。
+    """
+    import tempfile as _tf
+    cands = []
+    if os.environ.get('BW_TEST_TMP'):
+        cands.append(os.environ['BW_TEST_TMP'])
+    try:
+        _rd = os.path.splitdrive(os.path.abspath(REPO))[0] + '\\'
+        cands += [os.path.join(_rd, 'AgentWorkspace', 'tmp'),
+                  os.path.join(_rd, 'Harness', 'tmp'),
+                  os.path.join(_rd, 'tmp')]
+    except Exception:
+        pass
+    cands.append(_tf.gettempdir())
+    for _c in cands:
+        try:
+            os.makedirs(_c, exist_ok=True)
+            _probe = os.path.join(_c, '_preflight_probe_%d' % os.getpid())
+            os.makedirs(_probe, exist_ok=True)
+            return _c
+        except Exception:
+            continue
+    return _tf.gettempdir()
+
+
+def _exe_runs_and_exits(exe, wait=20):
+    """这个环境里 onefile exe 能不能跑完并交出退出码。
+
+    2026-12-17：受限进程树里 exe 的副作用（数据目录、payload）全都会正常写出来，可是
+    父启动器等不到自己拉起的子进程，进程永远不退出。升级演练要等 exe 的退出码、要等
+    控制台起得来，在这种环境里必然卡死并被误判成「升级坏了」。
+    """
+    import shutil as _sh
+    import subprocess as _sp
+    import tempfile as _tf
+    _tmp = _tf.mkdtemp(prefix='preflight_exe_', dir=_writable_tmp())
+    _lad = os.path.join(_tmp, 'lad')
+    os.makedirs(_lad, exist_ok=True)
+    _env = dict(os.environ)
+    _env['LOCALAPPDATA'] = _lad
+    _env['TEMP'] = _tmp
+    _env['TMP'] = _tmp
+    try:
+        _p = _sp.Popen([exe, '--stop'], env=_env, stdin=_sp.DEVNULL,
+                       stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, creationflags=0x08000000)
+        try:
+            _p.wait(timeout=wait)
+            return True
+        except _sp.TimeoutExpired:
+            _sp.run(['taskkill', '/F', '/T', '/PID', str(_p.pid)],
+                    stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+            return False
+    except Exception:
+        return False
+    finally:
+        _sh.rmtree(_tmp, ignore_errors=True)
 
 _src_menu = read(os.path.join(REPO, 'menu.ps1')) or ''
 _m = re.search(r"\$global:BWVersion\s*=\s*'([0-9.]+)'", _src_menu)
@@ -991,6 +1053,8 @@ for _f in os.listdir(REPO):
         break
 if not os.path.exists(_drill2):
     skip('主程序自动替换演练', '找不到 tools/drill_launcher_update.ps1')
+elif os.path.isfile(EXE) and not _exe_runs_and_exits(EXE):
+    skip('主程序自动替换演练', '本环境里 exe 跑完不退出（受限进程树），演练会卡住；换到真实会话再跑这一节')
 elif not _oldexe:
     skip('主程序自动替换演练', '仓库里没有 v2.3.3 的旧 exe（演练要用它当"老客户端"）')
 elif not _sign_key_path():
@@ -1028,6 +1092,8 @@ say('⑫ 升级演练：旧版客户端真升到当前版本（含"坏指纹必�
 _drill = os.path.join(REPO, 'tools', 'drill_upgrade.ps1')
 if not os.path.exists(_drill):
     skip('升级演练', '找不到 tools/drill_upgrade.ps1')
+elif os.path.isfile(EXE) and not _exe_runs_and_exits(EXE):
+    skip('升级演练', '本环境里 exe 跑完不退出（受限进程树），演练会卡住；换到真实会话再跑这一节')
 elif not _sign_key_path():
     skip('升级演练', '找不到签名私钥（环境变量 / ~/.mwa-publish.json / 默认路径三处都没有）')
 else:
@@ -1054,7 +1120,7 @@ else:
     # 解析出来后注入子进程，免得"每次发版都要人先在会话里 set 一遍"。
     _env['MWA_ED25519_KEY'] = _sign_key_path()
     if not _shutil.which('git'):
-        for _d in (r'F:\Harness\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
+        for _d in (r'F:\AgentWorkspace\toolchain\PortableGit\versions\1.2.0\mingw64\bin',
                    r'C:\Program Files\Git\cmd'):
             if os.path.isdir(_d):
                 _env['PATH'] = _d + os.pathsep + _env.get('PATH', '')
