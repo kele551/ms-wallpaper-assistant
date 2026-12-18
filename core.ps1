@@ -3951,11 +3951,24 @@ function Get-BwSrcKeywords([psobject]$c, [string]$key) {
   $txt = Format-BwSrcKeywords $raw
   if (-not $txt) { $txt = Format-BwSrcKeywords ([string]$def.DefaultKw) }
   if (-not $txt) { return @() }
-  # 2026-11-07 晚「加上荣誉池进行筛图」: 短别名排在队伍最前, 抓图时再展开成完整
-  # 检索式; 荣誉池是静态精选池, 翻到头靠关键词池兜底, 两个池不会互相饿死。
+  # 2026-12-18 用户「只是万象和随拍的选图规则需要变, 认可度高质量的图片」:
+  # 这两个源**只从社群评审池选图**(Featured / Quality / 获奖), 普通关键词整个不参与 ——
+  # 以前是"评审池排前面、关键词兜底", 兜底一上场就会把随手拍混进去, 等于规则没生效。
+  # 评审池是 deepcategory 递归大池(实测个位千到几万), 不存在翻完没图的问题;
+  # 真的翻到头, 下层的「用过的图轮回」会接手, 不需要关键词救命。
+  $aliases = @(Get-BwHonorAliases $c $key)
+  if ($aliases.Count -gt 0) {
+    $only = @()
+    foreach ($x in $aliases) {
+      $s = ([string]$x).Trim()
+      if ($s -and -not ($only -contains $s)) { $only += $s }
+    }
+    if ($only.Count -gt 0) { return @($only) }
+  }
+  # 走不到这里(只有没挂评审池的源才会到): 沿用老的关键词池。
   $base = @($txt -split ',')
   $all = @()
-  foreach ($x in (@(Get-BwHonorAliases $c $key) + $base)) {
+  foreach ($x in $base) {
     $s = ([string]$x).Trim()
     if ($s -and -not ($all -contains $s)) { $all += $s }
     if ($all.Count -ge 24) { break }
@@ -7227,6 +7240,8 @@ function Get-BwRotPool {
   if ($m -eq 'bing')    { return @(Get-BwBingAll) }               # 必应模式 -> 只必应库
   if ($m -eq 'commons') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
   if ($m -eq 'picsum')  { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+  # 2026-12-18 用户「精选还是要存在，其他模式不变」: 精选是第五个模式, 独立轮自己那个库;
+  # 原来四个模式(聚焦/必应/万象/随拍)的名字与行为一个字都不动。
   if ($m -eq 'wallhaven') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
   return @()
 }
@@ -7771,6 +7786,8 @@ function Get-BwWallhavenCandidates([string]$kw, [int]$page) {
         w        = [int]$d.dimension_x
         h        = [int]$d.dimension_y
         size     = [long]$d.file_size
+        fav      = [int]$d.favorites
+        views    = [int]$d.views
         uploaded = [string]$d.created_at
       }
     } catch {}
@@ -7798,8 +7815,27 @@ function Test-BwWallhavenPhoto([string]$tags) {
   if (-not ([string]$tags).Trim()) { return $true }
   $t = ([string]$tags).ToLower()
   $cg = '\b(digital art|digital 3d|3d|3d render|cg|cgi|render|rendering|illustration|concept art|fantasy|anime|cartoon|painting|drawing|vector art|photoshop|photo manipulation|photomanipulation|surreal|cyberpunk|game art|unreal engine|blender|octane|matte painting|fractal|abstract)\b'
+  # 2026-12-18 用户「代理的这个图片，没有什么要过滤的吗」: AI 生成图在 Wallhaven 也会混进
+  # general 分类, 看着像实拍但一张都不是真的。这类必须靠标签挡, 不能靠眼看。
+  $ai = '\b(ai generated|ai-generated|ai art|aiart|generative art|stable diffusion|midjourney|dall-e|dalle|neural network|prompt)\b'
   if ($t -match $cg) { return $false }
+  if ($t -match $ai) { return $false }
   return $true
+}
+# 认可度门槛(用户要的"认可度高"): Wallhaven 每张图都带收藏数与浏览数, 这是全站用户投票的结果。
+# 实测 sorting=favorites 下第 1 页收藏 315~761、第 5 页 118~132, 所以 120 这个门槛不会白丢图,
+# 只是把以后翻到更深页、或换检索词时掉到低分区的图挡在外面。
+function Get-BwWallhavenMinFav([psobject]$c) {
+  $v = 120
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_min_fav'] -and $c.src_wallhaven_min_fav) { $v = [int]$c.src_wallhaven_min_fav } } catch {}
+  if ($v -lt 0) { $v = 0 }
+  return $v
+}
+function Get-BwWallhavenMaxMB([psobject]$c) {
+  $v = 30
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_max_mb'] -and $c.src_wallhaven_max_mb) { $v = [int]$c.src_wallhaven_max_mb } } catch {}
+  if ($v -le 0) { $v = 30 }
+  return $v
 }
 # 下载刻意**不传 -TotalDeadline**: 那条路走 Get-BwBytes(Proxy=$null 直连), wallhaven 会挂死;
 # 不传时走 Invoke-WebRequest(跟随系统代理), 实测 3 张 3 成。
@@ -7875,6 +7911,23 @@ function Invoke-BwWallhavenFetch([int]$count, [switch]$Quiet, [switch]$Force, [s
         $tries++
         $token = Get-BwSrcKeyToken $key ([string]$cd.id)
         if ($seen.ContainsKey([string]$token) -or $haveKeys.ContainsKey([string]$token)) { $skip++; continue }
+        # 认可度硬闸(2026-12-18 用户「这个图片没有什么要过滤的吗」): 收藏数不够的直接不要,
+        # 同时挡掉超大原图(30MB 以上下载慢、还容易断)。两道闸都在详情请求之前, 不浪费一次请求。
+        $minFav = 0; $maxMB = 30
+        try { $minFav = Get-BwWallhavenMinFav $c; $maxMB = Get-BwWallhavenMaxMB $c } catch {}
+        $favN = 0; try { $favN = [int]$cd.fav } catch { $favN = 0 }
+        if (($minFav -gt 0) -and ($favN -lt $minFav)) {
+          Log ('精选壁纸 跳过认可度不足: ' + [string]$cd.id + ' 收藏 ' + $favN + ' < 门槛 ' + $minFav + ', 不影响其它图源')
+          $qskip++; $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); $seen[[string]$token] = $true
+          continue
+        }
+        $szMB = 0.0
+        try { if ($cd.size) { $szMB = [double]$cd.size / 1048576.0 } } catch {}
+        if (($maxMB -gt 0) -and ($szMB -gt $maxMB)) {
+          Log ('精选壁纸 跳过过大原图: ' + [string]$cd.id + ' ' + [string]::Format('{0:N1}', $szMB) + 'MB > ' + $maxMB + 'MB')
+          $qskip++; $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); $seen[[string]$token] = $true
+          continue
+        }
         # 详情: 搜索接口不给 tags, 单独取一次 —— 先挡非实拍, 再拿地名/主体去命名。
         $tagsTxt = ''
         try {
