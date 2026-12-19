@@ -3183,6 +3183,11 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
       $bandsRect.BeginAnimation([Windows.Media.RectangleGeometry]::RectProperty, $animBand)
     }
     # 等动画播完(用一次性的 DispatcherFrame, 到点就退出; 不做逐帧插值)
+    # 2026-12-19 实测：这条 PushFrame 一旦 DispatcherTimer 的 Tick 不触发就永远不返回
+    # （守护进程无控制台窗口拉起时偶发），调用方只能 75 秒超时。试过再加一条
+    # System.Timers.Timer 做硬闸 —— 无效：PowerShell 的事件脚本块要靠 runspace 执行，
+    # 而 runspace 正被 PushFrame 占着，回调根本轮不到。所以到点通道（-Quick）直接不进这段，
+    # 见 Set-BwWall 里 BwQuickBudget 的分支；动画只留给面板/手动换图（交互进程，消息泵正常）。
     $frame = New-Object Windows.Threading.DispatcherFrame
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds($totalMs + 60)
@@ -3199,13 +3204,9 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
     }
     # 保留原图层以便下次复用，但当前帧只显示已完整展开的新图。
     $fh.Old.Visibility = [Windows.Visibility]::Hidden
-    $settleFrame = New-Object Windows.Threading.DispatcherFrame
-    $settleTimer = New-Object Windows.Threading.DispatcherTimer
-    $settleTimer.Interval = [TimeSpan]::FromMilliseconds(34)
-    $settleTimer.Add_Tick({ $settleFrame.Continue = $false })
-    $settleTimer.Start()
-    [Windows.Threading.Dispatcher]::PushFrame($settleFrame)
-    $settleTimer.Stop()
+    # 2026-12-19 同上：这 34ms 的「让渲染走一帧」原本也靠 PushFrame，是第二个可能挂死的点。
+    # 合成在 WPF 渲染线程，主线程睡一下即可，不再进消息循环。
+    Start-Sleep -Milliseconds 60
     # 壁纸后台线程去设（那条 API ~0.5 秒），与动画并行；关窗时桌面已是新图。
     # 动画播完时壁纸通常已经设好（Join 立刻返回）；没设好就最多再等 1 秒。
     # 等壁纸真正落地后再撤窗；收尾保持完整不透明的新图，不让旧桌面在淡出期间透出。
@@ -3272,6 +3273,9 @@ function Set-BwWall([string]$path) {
     try { $spentQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds } catch { $spentQ = -1 }
   }
   $skipFx = ($spentQ -ge 25)
+  # 2026-12-19 到点通道（-Quick）一律不播百叶窗动画：守护进程是无窗口拉起的，那套 WPF
+  # 帧循环（PushFrame）偶发永远不返回，云端一天 5 次 75 秒超时全是这个。动画留给面板/手动。
+  if ($script:BwQuickBudget) { $skipFx = $true }
   # 2026-11-07 用户「我要的是整个桌面」：换图前先放一遍整屏百叶窗（桌面真的在动，不是面板）。
   if (($cur -ne $target) -and ((Get-BwDesktopFx) -eq 'blinds') -and (-not $skipFx)) {
     try { [void](Invoke-BwDesktopBlindsWin $cur $target) } catch {}
@@ -3279,7 +3283,11 @@ function Set-BwWall([string]$path) {
     # 这里再读一次注册表确认；已经是目标就跳过下面那次重复的 SPI（它要 ~0.5 秒）。
     try { $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper } catch {}
   } elseif ($skipFx) {
-    Log ('准时换图: 已用 ' + $spentQ + ' 秒，跳过百叶窗动画直接设桌面(不让动画拖住换图)') 'WARN'
+    if ($script:BwQuickBudget) {
+      Log '准时换图: 到点通道不播百叶窗动画(避开隐藏窗口里 WPF 帧循环卡死), 直接设桌面'
+    } else {
+      Log ('准时换图: 已用 ' + $spentQ + ' 秒，跳过百叶窗动画直接设桌面(不让动画拖住换图)') 'WARN'
+    }
   }
   if ($cur -and ($cur -eq $target)) {
     # 2026-10-17: 图没变, 但“填充方式”可能在开机/重启后被系统重置成居中 ——
@@ -11088,7 +11096,9 @@ function Invoke-BwOnTimeSwap {
           $iar = [double]$gd.W / [double]$gd.H
           if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
         }
+        $tSet = Get-Date
         $ok = Set-BwWall $p
+        $setMs = [int]((Get-Date) - $tSet).TotalMilliseconds
         $s.last_wall = $p
         $s.shown = [int]$s.shown + 1
         $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -11100,7 +11110,7 @@ function Invoke-BwOnTimeSwap {
         # 把刚换上的(已进 rot)和其余已用过的图一并从队列剔除, 面板数字即刻真实。
         if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
         Save-BwStateKeepFav $s
-        Log ('准时换图(本地零等待, 用时 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒) -> ' + $f.Name + ' [' + $pool.Tag + ']')
+        Log ('准时换图(本地零等待, 用时 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒, 其中设桌面 ' + $setMs + ' ms) -> ' + $f.Name + ' [' + $pool.Tag + ']')
         return $true
       }
     }
