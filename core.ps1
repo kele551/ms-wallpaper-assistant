@@ -3244,6 +3244,24 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
     $global:BwFxBusy = $false
   }
 }
+function Start-BwFxBlinds([string]$oldPath, [string]$newPath) {
+  # 2026-12-19 方案A：整屏百叶窗动画交给独立进程启动（不等它），主流程只管设壁纸。
+  # 那个进程自带 8 秒看门狗按 PID 自杀：WPF 帧循环卡住也挡不住桌面、拖不慢换图。
+  try {
+    if (-not $script:BwQuickBudget) { return $false }
+    if (-not $oldPath -or -not $newPath) { return $false }
+    if ($oldPath -ieq $newPath) { return $false }
+    $fx = Join-Path $global:BWRoot 'fx-blinds.ps1'
+    if (-not (Test-Path -LiteralPath $fx)) { return $false }
+    $ps5 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps5)) { $ps5 = 'powershell.exe' }
+    Start-Process -FilePath $ps5 -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fx, '-Old', $oldPath, '-New', $newPath) | Out-Null
+    Log '准时换图: 百叶窗动画已交给独立进程(不等待, 自带看门狗)'
+    return $true
+  } catch {
+    return $false
+  }
+}
 function Set-BwWall([string]$path) {
   # 已经是这张就不重复调 API, 少一次桌面重绘
   if (-not (Test-Path -LiteralPath $path)) { return $false }
@@ -3276,6 +3294,18 @@ function Set-BwWall([string]$path) {
   # 2026-12-19 到点通道（-Quick）一律不播百叶窗动画：守护进程是无窗口拉起的，那套 WPF
   # 帧循环（PushFrame）偶发永远不返回，云端一天 5 次 75 秒超时全是这个。动画留给面板/手动。
   if ($script:BwQuickBudget) { $skipFx = $true }
+  # 2026-12-19 方案A：到点通道干脆不进 WPF 帧循环 —— 先把桌面换好，再把动画甩给独立进程。
+  if ($script:BwQuickBudget) {
+    $rQuick = $true
+    if ($cur -and ($cur -eq $target)) {
+      # 图没变也要顺手校对填充方式（开机常被系统重置成居中），但不放动画。
+      if (-not (Test-BwStyleOk)) { $rQuick = (Set-BwDesktopWallpaper $target) }
+    } else {
+      $rQuick = (Set-BwDesktopWallpaper $target)
+    }
+    if ($rQuick -and ((Get-BwDesktopFx) -eq 'blinds')) { [void](Start-BwFxBlinds $cur $target) }
+    return $rQuick
+  }
   # 2026-11-07 用户「我要的是整个桌面」：换图前先放一遍整屏百叶窗（桌面真的在动，不是面板）。
   if (($cur -ne $target) -and ((Get-BwDesktopFx) -eq 'blinds') -and (-not $skipFx)) {
     try { [void](Invoke-BwDesktopBlindsWin $cur $target) } catch {}
