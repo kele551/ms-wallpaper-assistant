@@ -209,6 +209,73 @@ function Get-BwDeviceId {
   return $global:BwDeviceId
 }
 
+function Get-BwEnvFacts {
+  # 一次算清运行环境（进程内缓存），字段与 错误上报.py 的 _env_facts 一一对应。
+  # 2026-12-19 用户「机器的系统也能识别」「再想想加上什么信息，你好解决问题」：
+  # 面板/换图出错时，光有版本号分不清是哪台机器、什么系统、有没有 WebView2/.NET，
+  # 所以把这几个「一问就要用户截图」的项一次性带上；每一项单独 try，失败不影响上报。
+  if ($global:BwEnvFacts) { return $global:BwEnvFacts }
+  $f = [ordered]@{ host = ''; os_name = ''; ps_ver = ''; dotnet = ''; webview2 = ''
+                   screen = ''; tz = ''; ui_lang = ''; admin = ''; boot_s = 0; proxy = '' }
+  try { $f.host = [string]$env:COMPUTERNAME } catch {}
+  try { $f.ps_ver = $PSVersionTable.PSVersion.ToString() } catch {}
+  try {
+    $cv = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+    $nm = [string]$cv.ProductName
+    $br = [string]$cv.CurrentBuildNumber
+    if ($br -match '^\d+$' -and [int]$br -ge 22000 -and $nm.StartsWith('Windows 10')) {
+      $nm = 'Windows 11' + $nm.Substring(10)
+    }
+    $f.os_name = (($nm + ' ' + [string]$cv.DisplayVersion).Trim() + $(if ($br) { ' (' + $br + ')' } else { '' }))
+  } catch {}
+  try {
+    $rel = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release -ErrorAction Stop).Release
+    if ($rel -ge 533320) { $f.dotnet = '4.8.1' }
+    elseif ($rel -ge 528040) { $f.dotnet = '4.8' }
+    elseif ($rel -ge 461808) { $f.dotnet = '4.7.2' }
+    elseif ($rel -ge 461308) { $f.dotnet = '4.7.1' }
+    elseif ($rel -ge 460798) { $f.dotnet = '4.7' }
+    elseif ($rel -ge 394802) { $f.dotnet = '4.6.2' }
+    else { $f.dotnet = '4.6-' }
+  } catch {}
+  try {
+    $wv = $null
+    foreach ($p in @('HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+                     'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+                     'HKCU:\Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}')) {
+      $wv = (Get-ItemProperty -Path $p -Name pv -ErrorAction SilentlyContinue).pv
+      if ($wv) { break }
+    }
+    if ($wv) { $f.webview2 = [string]$wv } else { $f.webview2 = 'none' }
+  } catch {}
+  try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $f.screen = ('{0}x{1}' -f $b.Width, $b.Height)
+    try {
+      $lp = (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name LogPixels -ErrorAction SilentlyContinue).LogPixels
+      if ($lp -and $lp -ne 96) { $f.screen += ('@{0}%' -f [int]([math]::Round($lp * 100 / 96))) } else { $f.screen += '@100%' }
+    } catch { $f.screen += '@?' }
+  } catch {}
+  try {
+    $f.tz = [string](Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' -Name TimeZoneKeyName -ErrorAction SilentlyContinue).TimeZoneKeyName
+  } catch {}
+  try { $f.ui_lang = [System.Globalization.CultureInfo]::CurrentUICulture.Name } catch {}
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    if ($pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { $f.admin = '1' } else { $f.admin = '0' }
+  } catch {}
+  try { $f.boot_s = [int]([Environment]::TickCount64 / 1000) } catch { try { $f.boot_s = [int]([Environment]::TickCount / 1000) } catch {} }
+  try {
+    $ie = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($ie.ProxyEnable -eq 1) { if ($ie.ProxyServer) { $f.proxy = [string]$ie.ProxyServer } else { $f.proxy = 'on' } }
+    else { $f.proxy = 'off' }
+  } catch {}
+  $global:BwEnvFacts = $f
+  return $f
+}
+
 function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error') {
   # 2026-12-19 用户「控制面板打不开不能上传错误应该修复」：
   # 面板/浏览器起不来以前只记 WARN 日志，云端错误库看不到。这里由 core.ps1 自己 POST 一行。
@@ -263,14 +330,21 @@ function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'e
       severity = $severity
     }
     if (-not $global:BwNoDevice) { $row['device'] = (Get-BwDeviceId) }
+    try {
+      $envf = Get-BwEnvFacts
+      foreach ($k in $envf.Keys) { $row[$k] = $envf[$k] }
+    } catch {}
     $line = ($row | ConvertTo-Json -Compress)
     $sent = (& $post $line)
-    if (-not $sent -and $row.Contains('device')) {
-      # 库里可能还没建 device 列：剥掉这列重发一次，成功就记住以后不再带，绝不因为这一列丢整条
-      $row.Remove('device')
+    if (-not $sent -and ($row.Contains('host') -or $row.Contains('device'))) {
+      # 库里可能还没建 device / 环境列：把「可选列」一次全剥掉重发，绝不因为多一列丢整条
+      foreach ($k in @('host', 'os_name', 'ps_ver', 'dotnet', 'webview2', 'screen',
+                       'tz', 'ui_lang', 'admin', 'boot_s', 'proxy', 'device')) {
+        if ($row.Contains($k)) { $row.Remove($k) }
+      }
+      if (-not $row.Contains('device')) { $global:BwNoDevice = $true }
       $line = ($row | ConvertTo-Json -Compress)
       $sent = (& $post $line)
-      if ($sent) { $global:BwNoDevice = $true }
     }
     if (-not $sent) { [void]$left.Add($line) }
   }
