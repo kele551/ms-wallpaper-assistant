@@ -864,6 +864,16 @@ def clean_env():
     return env
 
 
+def kill_tree(pid):
+    """连子孙一起结束。core.ps1 会拉起 WPF 覆盖窗等子进程，只杀父进程会留下僵死壳。"""
+    try:
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)],
+                       creationflags=CREATE_NO_WINDOW,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    except Exception:
+        pass
+
+
 def ps(script, args=(), no_window=True, wait=True, timeout=None, env=None):
     cmd = [PS_EXE, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script]
     cmd.extend(args)
@@ -875,7 +885,17 @@ def ps(script, args=(), no_window=True, wait=True, timeout=None, env=None):
         # 2026-11-29 用户「到时间根本不切换」「日志不能实时记录故障」：到点换图那次调用
         # 必须带超时 —— 以前 subprocess.run 没有 timeout，core.ps1 里一个挂死的网络请求
         # 能让守护线程几分钟一声不吭，日志上就是「到点不换、也没有任何报错」。
-        return subprocess.run(cmd, creationflags=flags, env=run_env, timeout=timeout).returncode
+        # 2026-12-19 超时不能只让 Python 干等：subprocess.run 超时只结束父进程本身，
+        # 卡在 WPF 动画帧里的 powershell 会继续活着，下一轮再来还撞同一个状态。
+        # 改成 Popen + communicate(timeout)，超时连进程树一起结束再抛出。
+        p = subprocess.Popen(cmd, creationflags=flags, env=run_env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(p.pid)
+            raise
+        return p.returncode
     return subprocess.Popen(cmd, creationflags=flags, env=run_env)
 
 
