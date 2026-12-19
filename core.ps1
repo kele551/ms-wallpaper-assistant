@@ -144,6 +144,119 @@ $global:BwPanelGalleryCache = @{}
 # **没有 -LiteralPath** (实测 Get-Command New-Item 只列 Path/Name/ItemType/Value/Force...),
 # 传它会抛 ParameterBindingException。那是环境差异不是权限问题, 会让"能写的盘"
 # 被误判成"写不进去"。.NET API 没有这个坑。
+function Open-BwBrowser([string]$url) {
+  # 2026-12-19 用户「一开机壁纸能换, 但控制面板打不开」：
+  # 面板服务其实全好(端口在听、页面 200), 卡在最后「交给系统打开」这一步 ——
+  # 开机那条链里 Start-Process <url> 直接报「找不到应用程序」, cmd start 也 Access denied,
+  # 而浏览器本体是能起的。所以这里加第二道: 关联打不开就直接拉浏览器 exe。
+  if (-not $url) { return $false }
+  try { Start-Process $url -ErrorAction Stop; return $true } catch {}
+  $exes = New-Object System.Collections.ArrayList
+  $pf86 = $env:ProgramFiles
+  try { $pf86 = [string][Environment]::GetEnvironmentVariable('ProgramFiles(x86)') } catch {}
+  foreach ($k in @('HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice',
+                   'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice')) {
+    try {
+      $prog = [string](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProgId
+      if (-not $prog) { continue }
+      $cmd = [string](Get-ItemProperty -LiteralPath ('Registry::HKEY_CLASSES_ROOT\' + $prog + '\shell\open\command') -ErrorAction SilentlyContinue).'(default)'
+      if ($cmd -match '"([^"]+\.exe)"') { [void]$exes.Add($Matches[1]) }
+      elseif ($cmd -match '([A-Za-z]:\\[^"]*?\.exe)') { [void]$exes.Add($Matches[1]) }
+    } catch {}
+  }
+  foreach ($c in @(
+      (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+      (Join-Path $pf86 'Google\Chrome\Application\chrome.exe'),
+      (Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'),
+      (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+      (Join-Path $env:ProgramFiles 'Mozilla Firefox\firefox.exe'),
+      (Join-Path $pf86 'Mozilla Firefox\firefox.exe'))) {
+    if ($c) { [void]$exes.Add($c) }
+  }
+  foreach ($e in $exes) {
+    if (-not $e) { continue }
+    if (-not (Test-Path -LiteralPath $e)) { continue }
+    try {
+      Start-Process -FilePath $e -ArgumentList $url -ErrorAction Stop
+      Log ('面板: 交给系统打开的关联起不来, 直接拉浏览器 -> ' + $e)
+      return $true
+    } catch {}
+  }
+  try {
+    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'start', '""', $url -WindowStyle Hidden -ErrorAction Stop
+    Log '面板: 关联与直启都不行, 走 cmd start 兜底'
+    return $true
+  } catch {}
+  return $false
+}
+
+function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error') {
+  # 2026-12-19 用户「控制面板打不开不能上传错误应该修复」：
+  # 面板/浏览器起不来以前只记 WARN 日志，云端错误库看不到。这里由 core.ps1 自己 POST 一行。
+  # 为什么不走 Python 上报模块：错误上报.py 是被 --hidden-import 编进 exe 的 PYZ 的，
+  # frozen 下 import 命中的是内嵌旧副本，热更换外部 .py 对它不生效（实测 2026-12-19）。
+  # 只发快照里确实存在的列（9 个 v1 字段 + kind/severity），不发 diag_*（库还没建这几列）。
+  # 失败（开机代理未就绪等）就落到 上报待发.jsonl，下次调用先补发，绝不丢。
+  $dir = $global:BWRoot
+  if (-not $dir) { return $false }
+  $url = 'https://llemyzdbfxwzpnmwviwy.supabase.co/rest/v1/errors'
+  # 与 错误上报.py 内置的是同一把 publishable key（RLS 只写不可读，可公开）
+  $key = 'sb_publishable_tuepS2QT3eMYlKPq1KRWvg_uBv925I2'
+  $pend = Join-Path $dir '上报待发.jsonl'
+  $hdr = @{ apikey = $key; Authorization = ('Bearer ' + $key) }
+  $enc = New-Object System.Text.UTF8Encoding($false)
+
+  $post = {
+    param([string]$line)
+    try {
+      Invoke-RestMethod -Uri $url -Method Post -Headers $hdr -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($line)) -TimeoutSec 8 | Out-Null
+      return $true
+    } catch { return $false }
+  }
+
+  # ① 先补发积压（开机那次发不出去的）
+  $left = New-Object System.Collections.ArrayList
+  if (Test-Path -LiteralPath $pend) {
+    try {
+      foreach ($ln in @(Get-Content -LiteralPath $pend -Encoding UTF8)) {
+        if (-not $ln) { continue }
+        if (-not (& $post $ln)) { [void]$left.Add($ln) }
+      }
+    } catch {}
+  }
+
+  # ② 再发本条
+  $sent = $false
+  if ($event) {
+    $ver = ''
+    try { $ver = [string]$global:BWVersion } catch {}
+    $row = [ordered]@{
+      project = 'wallpaper'
+      report_id = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
+      event = $event
+      exc_type = ''
+      stack_tail = [string]$detail
+      version = $ver
+      build_id = $ver
+      provider = 'wallpaper'
+      day = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+      kind = $kind
+      severity = $severity
+    }
+    $line = ($row | ConvertTo-Json -Compress)
+    $sent = (& $post $line)
+    if (-not $sent) { [void]$left.Add($line) }
+  }
+
+  # ③ 回写队列（最多留 20 条，防无限堆）
+  try {
+    if ($left.Count -gt 20) { $left = $left[($left.Count - 20)..($left.Count - 1)] }
+    if ($left.Count -gt 0) { [IO.File]::WriteAllText($pend, (($left -join "`n") + "`n"), $enc) }
+    elseif (Test-Path -LiteralPath $pend) { Remove-Item -LiteralPath $pend -Force }
+  } catch {}
+  return $sent
+}
+
 function New-BwDir([string]$dir) {
   if (-not $dir) { return $false }
   if (Test-Path -LiteralPath $dir) { return $true }
@@ -675,7 +788,7 @@ function Get-BwConfig {
   # 两个字段必须同口径: 后台/前端还有多处直接读 bing_only(24 小时节奏、tick、历史筛选)。
   # 手改 config.json 只写了一个时, 这里以 wallpaper_mode 为准把另一个对齐。
   $wmNow = ([string]$c.wallpaper_mode).Trim().ToLower()
-  if (@('focus','bing','commons','picsum') -notcontains $wmNow) { $wmNow = 'focus' }
+  if (@('focus','bing','commons','picsum','wallhaven') -notcontains $wmNow) { $wmNow = 'focus' }
   Add-Member -InputObject $c NoteProperty wallpaper_mode $wmNow -Force
   Add-Member -InputObject $c NoteProperty bing_only ([bool]($wmNow -eq 'bing')) -Force
   if (-not $c.PSObject.Properties['desktop_shortcut']) { Add-Member -InputObject $c NoteProperty desktop_shortcut 'on' -Force }
@@ -1145,6 +1258,31 @@ function Test-BwIsLoopbackHttp([string]$url) {
   return ([string]$url) -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?($|/)'
 }
 # 升级请求一律直连(不绕本机代理: 本机代理可能正是狐径, 而 Gitee 本来就直连更快)
+# 系统代理对象(进程内缓存 60 秒)。2026-12-18 Wallhaven 用: 该站国内直连超时, 只能经 v2rayN 的
+# HTTP 入站(127.0.0.1:10828)出去。实测 PS 5.1 下 GetSystemWebProxy() 返回的对象一握手就挂,
+# 显式 New-Object System.Net.WebProxy('http://127.0.0.1:10828') 才 200, 所以从注册表自己读地址来建。
+# 代理关着 / 读不到 -> 返回 $null, 调用方按直连处理(该源抓不到, 但不影响其它源)。
+# 2026-12-18 晚: 原来只读一次就永久记住 —— 开机时代理没开, 之后开起来也不认, 得重启程序。
+# 改成 60 秒 TTL: 开关代理后一分钟内自动跟手, 又不会每个请求都去读注册表。
+$global:BWSysProxyObj = $null
+$global:BWSysProxyAt = $null
+function Get-BwSystemProxyObj {
+  $now = Get-Date
+  if ($global:BWSysProxyAt -and (($now - $global:BWSysProxyAt).TotalSeconds -lt 60)) { return $global:BWSysProxyObj }
+  $global:BWSysProxyAt = $now
+  $global:BWSysProxyObj = $null
+  try {
+    $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($reg -and ([int]$reg.ProxyEnable -eq 1) -and [string]$reg.ProxyServer) {
+      $ps = ([string]$reg.ProxyServer).Trim()
+      if ($ps -notmatch '^[a-zA-Z]+://') { $ps = 'http://' + $ps }
+      $wp = New-Object System.Net.WebProxy($ps)
+      $wp.BypassProxyOnLocal = $false
+      $global:BWSysProxyObj = $wp
+    }
+  } catch { $global:BWSysProxyObj = $null }
+  return $global:BWSysProxyObj
+}
 function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0) {
   # 2026-10-12 (审查 P1): 原来用 WebClient.DownloadData —— $timeoutSec 根本没接到任何超时设置上,
   # 坏网口一次能挂满默认 100 秒, 三次重试叠加更久(后台巡检被一个死地址拖成好几分钟)。
@@ -1182,7 +1320,16 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0)
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
       $req = [System.Net.HttpWebRequest]::Create($url)
       $req.UserAgent = 'MSWallpaperAssistant/2.4.3 (https://github.com/kele551/ms-wallpaper-assistant)'
-      $req.Proxy = $null
+      # 2026-12-18 Wallhaven 图源: wallhaven.cc 直连超时(curl 返回 000), 必须经 v2rayN 的
+      # 系统代理(127.0.0.1:10828, 规则分流)才能 200。只对这一个域名放行系统代理;
+      # 维基/必应/聚焦在国内直连就通, 仍走 $null 直连, 不多绕一跳。
+      # 实测(PS 5.1): GetSystemWebProxy() 给的对象握手会挂("unexpected error occurred on a send"),
+      # 显式 New-Object WebProxy('http://127.0.0.1:10828') 才 200 —— 必须走后者。
+      if ($url -match '(?i)^https?://([a-z0-9-]+\.)*wallhaven\.(cc|net)(/|$)') {
+        $req.Proxy = Get-BwSystemProxyObj
+      } else {
+        $req.Proxy = $null
+      }
       $req.Timeout = $attemptMs
       $req.ReadWriteTimeout = $attemptMs
       $resp = $req.GetResponse()
@@ -2229,6 +2376,7 @@ function Clear-BwUsedOldest($s, [string]$mode, [int]$want) {
     $c = Get-BwConfig
     if ($mode -eq 'commons') { $dir = Get-BwSrcDir $c 'commons' }
     elseif ($mode -eq 'picsum') { $dir = Get-BwSrcDir $c 'picsum' }
+    elseif ($mode -eq 'wallhaven') { $dir = Get-BwSrcDir $c 'wallhaven' }
     elseif ($mode -eq 'bing') { $dir = [string]$c.bing_save_dir }
     else { $dir = [string]$c.spotlight_save_dir }
     if ((-not $dir) -or (-not (Test-Path -LiteralPath $dir -PathType Container))) { return 0 }
@@ -2241,6 +2389,7 @@ function Clear-BwUsedOldest($s, [string]$mode, [int]$want) {
     # 保留下限与该源的库容上限一致 —— 只有库超过上限(与聚焦/必应同一道闸)才淘汰, 没满就一张都不删。
     if ($mode -eq 'commons') { $kc = Get-BwSrcCap $c 'commons' }
     elseif ($mode -eq 'picsum') { $kc = Get-BwSrcCap $c 'picsum' }
+    elseif ($mode -eq 'wallhaven') { $kc = Get-BwSrcCap $c 'wallhaven' }
     elseif ($mode -eq 'bing') { $kc = Get-BwBingCap $c }
     else { $kc = Get-BwLibCap $c }
     if (($kc -le 0) -or ($kc -ge 99999)) { $keepMin = 999999 } else { $keepMin = $kc }
@@ -3034,6 +3183,11 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
       $bandsRect.BeginAnimation([Windows.Media.RectangleGeometry]::RectProperty, $animBand)
     }
     # 等动画播完(用一次性的 DispatcherFrame, 到点就退出; 不做逐帧插值)
+    # 2026-12-19 实测：这条 PushFrame 一旦 DispatcherTimer 的 Tick 不触发就永远不返回
+    # （守护进程无控制台窗口拉起时偶发），调用方只能 75 秒超时。试过再加一条
+    # System.Timers.Timer 做硬闸 —— 无效：PowerShell 的事件脚本块要靠 runspace 执行，
+    # 而 runspace 正被 PushFrame 占着，回调根本轮不到。所以到点通道（-Quick）直接不进这段，
+    # 见 Set-BwWall 里 BwQuickBudget 的分支；动画只留给面板/手动换图（交互进程，消息泵正常）。
     $frame = New-Object Windows.Threading.DispatcherFrame
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds($totalMs + 60)
@@ -3050,13 +3204,9 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
     }
     # 保留原图层以便下次复用，但当前帧只显示已完整展开的新图。
     $fh.Old.Visibility = [Windows.Visibility]::Hidden
-    $settleFrame = New-Object Windows.Threading.DispatcherFrame
-    $settleTimer = New-Object Windows.Threading.DispatcherTimer
-    $settleTimer.Interval = [TimeSpan]::FromMilliseconds(34)
-    $settleTimer.Add_Tick({ $settleFrame.Continue = $false })
-    $settleTimer.Start()
-    [Windows.Threading.Dispatcher]::PushFrame($settleFrame)
-    $settleTimer.Stop()
+    # 2026-12-19 同上：这 34ms 的「让渲染走一帧」原本也靠 PushFrame，是第二个可能挂死的点。
+    # 合成在 WPF 渲染线程，主线程睡一下即可，不再进消息循环。
+    Start-Sleep -Milliseconds 60
     # 壁纸后台线程去设（那条 API ~0.5 秒），与动画并行；关窗时桌面已是新图。
     # 动画播完时壁纸通常已经设好（Join 立刻返回）；没设好就最多再等 1 秒。
     # 等壁纸真正落地后再撤窗；收尾保持完整不透明的新图，不让旧桌面在淡出期间透出。
@@ -3094,6 +3244,24 @@ function Invoke-BwDesktopBlindsWin([string]$oldPath, [string]$newPath) {
     $global:BwFxBusy = $false
   }
 }
+function Start-BwFxBlinds([string]$oldPath, [string]$newPath) {
+  # 2026-12-19 方案A：整屏百叶窗动画交给独立进程启动（不等它），主流程只管设壁纸。
+  # 那个进程自带 8 秒看门狗按 PID 自杀：WPF 帧循环卡住也挡不住桌面、拖不慢换图。
+  try {
+    if (-not $script:BwQuickBudget) { return $false }
+    if (-not $oldPath -or -not $newPath) { return $false }
+    if ($oldPath -ieq $newPath) { return $false }
+    $fx = Join-Path $global:BWRoot 'fx-blinds.ps1'
+    if (-not (Test-Path -LiteralPath $fx)) { return $false }
+    $ps5 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps5)) { $ps5 = 'powershell.exe' }
+    Start-Process -FilePath $ps5 -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fx, '-Old', $oldPath, '-New', $newPath) | Out-Null
+    Log '准时换图: 百叶窗动画已交给独立进程(不等待, 自带看门狗)'
+    return $true
+  } catch {
+    return $false
+  }
+}
 function Set-BwWall([string]$path) {
   # 已经是这张就不重复调 API, 少一次桌面重绘
   if (-not (Test-Path -LiteralPath $path)) { return $false }
@@ -3123,6 +3291,21 @@ function Set-BwWall([string]$path) {
     try { $spentQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds } catch { $spentQ = -1 }
   }
   $skipFx = ($spentQ -ge 25)
+  # 2026-12-19 到点通道（-Quick）一律不播百叶窗动画：守护进程是无窗口拉起的，那套 WPF
+  # 帧循环（PushFrame）偶发永远不返回，云端一天 5 次 75 秒超时全是这个。动画留给面板/手动。
+  if ($script:BwQuickBudget) { $skipFx = $true }
+  # 2026-12-19 方案A：到点通道干脆不进 WPF 帧循环 —— 先把桌面换好，再把动画甩给独立进程。
+  if ($script:BwQuickBudget) {
+    $rQuick = $true
+    if ($cur -and ($cur -eq $target)) {
+      # 图没变也要顺手校对填充方式（开机常被系统重置成居中），但不放动画。
+      if (-not (Test-BwStyleOk)) { $rQuick = (Set-BwDesktopWallpaper $target) }
+    } else {
+      $rQuick = (Set-BwDesktopWallpaper $target)
+    }
+    if ($rQuick -and ((Get-BwDesktopFx) -eq 'blinds')) { [void](Start-BwFxBlinds $cur $target) }
+    return $rQuick
+  }
   # 2026-11-07 用户「我要的是整个桌面」：换图前先放一遍整屏百叶窗（桌面真的在动，不是面板）。
   if (($cur -ne $target) -and ((Get-BwDesktopFx) -eq 'blinds') -and (-not $skipFx)) {
     try { [void](Invoke-BwDesktopBlindsWin $cur $target) } catch {}
@@ -3130,7 +3313,11 @@ function Set-BwWall([string]$path) {
     # 这里再读一次注册表确认；已经是目标就跳过下面那次重复的 SPI（它要 ~0.5 秒）。
     try { $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper } catch {}
   } elseif ($skipFx) {
-    Log ('准时换图: 已用 ' + $spentQ + ' 秒，跳过百叶窗动画直接设桌面(不让动画拖住换图)') 'WARN'
+    if ($script:BwQuickBudget) {
+      Log '准时换图: 到点通道不播百叶窗动画(避开隐藏窗口里 WPF 帧循环卡死), 直接设桌面'
+    } else {
+      Log ('准时换图: 已用 ' + $spentQ + ' 秒，跳过百叶窗动画直接设桌面(不让动画拖住换图)') 'WARN'
+    }
   }
   if ($cur -and ($cur -eq $target)) {
     # 2026-10-17: 图没变, 但“填充方式”可能在开机/重启后被系统重置成居中 ——
@@ -3572,6 +3759,29 @@ function Get-BwSourceDefs {
       FullKey      = 'src_picsum_full_w'
       FullDef      = 2560
       LandscapeOnly = $false
+    },
+    [PSCustomObject]@{
+      # 2026-12-18 用户「加上第五个图源」: Pixabay 实测不可用(CDN 只公开 1280 宽,
+      # _1920/_2560/_3840 与无后缀全 403; 4K 原图字段要 approved full API access, 注册还被 CF 挡),
+      # 改接 Wallhaven —— SFW 搜索免 Key, 实测 atleast=3840x2160 + ratios=16x9 命中 5145 张,
+      # 实下 5469x3075 / 3840x2160 / 5120x2880 三张全成(2-3 MB), 内容是真实地理实拍。
+      # 命名不用它的英文 tag 直接当名字: tags 走离线词典认地名+主体(tags 常带 japan/castle),
+      # 认不出再退到关键词的中文主题词; 拍摄日没有 EXIF, 退到上传日(created_at)。
+      Key          = 'wallhaven'
+      Name         = '精选壁纸'
+      EnableKey    = 'src_wallhaven_on'
+      DirKey       = 'src_wallhaven_dir'
+      CapKey       = 'src_wallhaven_cap'
+      KwKey        = 'src_wallhaven_kw'
+      # 2026-12-18 实测: 光搜 landscape 会大量落到 CG/合成壁纸(赛博朋克城市、拼接山景、插画庭园),
+      # 那是用户明确不要的。带 photography 的标签命中量仍有 400~1200, 出来的基本是实拍。
+      DefaultKw    = 'landscape photography,nature photography,mountain photography,ocean photography,forest photography,desert photography,waterfall photography,sunrise photography'
+      MinKey       = 'src_wallhaven_min_w'
+      # API 侧已用 atleast=3840x2160 + ratios=16x9 预筛, 这里与另两源同按 2.5K 满屏线收。
+      MinDef       = 3840
+      FullKey      = 'src_wallhaven_full_w'
+      FullDef      = 2560
+      LandscapeOnly = $false
     }
   )
 }
@@ -3588,7 +3798,7 @@ function Get-BwMode {
     $c = Get-BwConfig
     if ($c -and $c.PSObject.Properties['wallpaper_mode']) {
       $m = ([string]$c.wallpaper_mode).Trim().ToLower()
-      if ($m -eq 'bing' -or $m -eq 'commons' -or $m -eq 'picsum' -or $m -eq 'focus') { return $m }
+      if ($m -eq 'bing' -or $m -eq 'commons' -or $m -eq 'picsum' -or $m -eq 'wallhaven' -or $m -eq 'focus') { return $m }
     }
     if ($c -and $c.bing_only) { return 'bing' }
   } catch {}
@@ -3599,6 +3809,7 @@ function Get-BwModeSrcKey {
   $m = Get-BwMode
   if ($m -eq 'commons') { return 'commons' }
   if ($m -eq 'picsum')  { return 'picsum' }
+  if ($m -eq 'wallhaven') { return 'wallhaven' }
   return $null
 }
 # 这个源的"最低线 / 满屏线"(像素宽)。0 = 不限。
@@ -3822,6 +4033,7 @@ function Get-BwSrcEnabled([psobject]$c, [string]$key) {
   } elseif ($c -and $c.bing_only) { $m = 'bing' }
   if ($m -eq 'commons') { return ($key -eq 'commons') }
   if ($m -eq 'picsum')  { return ($key -eq 'picsum') }
+  if ($m -eq 'wallhaven') { return ($key -eq 'wallhaven') }
   if (-not $c) { return $true }
   try {
     if (-not $c.PSObject.Properties[$def.EnableKey]) { return $false }
@@ -3890,11 +4102,24 @@ function Get-BwSrcKeywords([psobject]$c, [string]$key) {
   $txt = Format-BwSrcKeywords $raw
   if (-not $txt) { $txt = Format-BwSrcKeywords ([string]$def.DefaultKw) }
   if (-not $txt) { return @() }
-  # 2026-11-07 晚「加上荣誉池进行筛图」: 短别名排在队伍最前, 抓图时再展开成完整
-  # 检索式; 荣誉池是静态精选池, 翻到头靠关键词池兜底, 两个池不会互相饿死。
+  # 2026-12-18 用户「只是万象和随拍的选图规则需要变, 认可度高质量的图片」:
+  # 这两个源**只从社群评审池选图**(Featured / Quality / 获奖), 普通关键词整个不参与 ——
+  # 以前是"评审池排前面、关键词兜底", 兜底一上场就会把随手拍混进去, 等于规则没生效。
+  # 评审池是 deepcategory 递归大池(实测个位千到几万), 不存在翻完没图的问题;
+  # 真的翻到头, 下层的「用过的图轮回」会接手, 不需要关键词救命。
+  $aliases = @(Get-BwHonorAliases $c $key)
+  if ($aliases.Count -gt 0) {
+    $only = @()
+    foreach ($x in $aliases) {
+      $s = ([string]$x).Trim()
+      if ($s -and -not ($only -contains $s)) { $only += $s }
+    }
+    if ($only.Count -gt 0) { return @($only) }
+  }
+  # 走不到这里(只有没挂评审池的源才会到): 沿用老的关键词池。
   $base = @($txt -split ',')
   $all = @()
-  foreach ($x in (@(Get-BwHonorAliases $c $key) + $base)) {
+  foreach ($x in $base) {
     $s = ([string]$x).Trim()
     if ($s -and -not ($all -contains $s)) { $all += $s }
     if ($all.Count -ge 24) { break }
@@ -3938,6 +4163,31 @@ function Get-BwHonorQueries {
     #   Wiki Loves Earth winners / of places in Asia —— 这几个根分类都不存在。
     '精选风景'      = 'deepcategory:"Featured pictures of landscapes"'
     '优质风景'      = 'deepcategory:"Quality images of landscapes"'
+    # 2026-12-18 晚 用户「维基要选认可度高的图片 / Picsum 同样是认可度要高的图片」:
+    # 下面这批**全部是 Commons 社群评审过的池子**, 一个普通上传都不进 ——
+    #   Featured pictures  = 每天只在全站挑出几张的"精选图片", 认可度最高;
+    #   Quality images     = 社群逐张评审通过的"优质图片", 构图/光线/分辨率都有门槛;
+    #   Winners / Finalists = Wiki Loves Earth / Monuments 获奖与决赛(原有别名)。
+    # 风景子类按主题拆开, 轮换时能换到不同地貌, 不再全挤在 landscapes 一个大池里。
+    # 括号里是 2026-12-18 实测的分类自身文件数(deepcategory 会再递归子类, 实际命中更多)。
+    '精选山脉'      = 'deepcategory:"Featured pictures of mountains"'      # 177
+    '精选湖泊'      = 'deepcategory:"Featured pictures of lakes"'         # 152
+    '精选日落'      = 'deepcategory:"Featured pictures of sunsets"'       # 130
+    '精选日出'      = 'deepcategory:"Featured pictures of sunrises"'      # 100
+    '精选海岸'      = 'deepcategory:"Featured pictures of coasts"'        # 52
+    '精选森林'      = 'deepcategory:"Featured pictures of forests"'       # 66
+    '优质山脉'      = 'deepcategory:"Quality images of mountains"'        # 226
+    '优质湖泊'      = 'deepcategory:"Quality images of lakes"'            # 356
+    '优质日落'      = 'deepcategory:"Quality images of sunsets"'          # 505
+    '优质山谷'      = 'deepcategory:"Quality images of valleys"'          # 572
+    '优质瀑布'      = 'deepcategory:"Quality images of waterfalls"'       # 192
+    '优质海岸'      = 'deepcategory:"Quality images of coasts"'           # 131
+    '优质海滩'      = 'deepcategory:"Quality images of beaches"'          # 201
+    '优质雪景'      = 'deepcategory:"Quality images of snow"'             # 1288
+    # 人文/城市这条线给「随拍」: 同样是评审过的建筑与桥, 不掺随手拍。
+    '优质楼宇'      = 'deepcategory:"Quality images of buildings"'        # 686
+    '优质城堡'      = 'deepcategory:"Quality images of castles"'          # 253
+    '精选桥梁'      = 'deepcategory:"Featured pictures of bridges"'       # 157
   }
 }
 function Get-BwHonorQuery([string]$kw) {
@@ -3956,8 +4206,10 @@ function Get-BwHonorAliases([psobject]$c, [string]$key) {
     $s = ([string]$v).Trim().ToLower()
     if (@('off','false','0','no','关') -contains $s) { return @() }
   }
-  if ([string]$key -eq 'commons') { return @('精选风景','优质风景','精选自然','WLE获奖','年度图片','WLE德国获奖','WLE决赛') }
-  if ([string]$key -eq 'picsum')  { return @('精选建筑','WLM德国获奖','年度图片','WLM2013获奖','WLM2014获奖','WLM2015获奖','WLM2016获奖','WLM俄罗斯获奖') }
+  # 2026-12-18 晚 用户「维基要选认可度高的图片」: 别名池按认可度排满(上限 24 条, 见 Get-BwSrcKeywords),
+  # 只留 6 条普通关键词兜底 —— 宁可池子小, 也不让随手拍混进来。
+  if ([string]$key -eq 'commons') { return @('精选风景','精选山脉','精选湖泊','精选日落','精选海岸','精选森林','优质风景','优质山脉','优质湖泊','优质日落','优质山谷','优质瀑布','优质海岸','优质雪景','精选自然','WLE获奖','年度图片','WLE德国获奖') }
+  if ([string]$key -eq 'picsum')  { return @('精选建筑','优质楼宇','优质城堡','精选桥梁','WLM德国获奖','年度图片','WLM2013获奖','WLM2014获奖','WLM2015获奖','WLM2016获奖','WLM俄罗斯获奖') }
   return @()
 }
 # 荣誉标识只认**图片自己 Categories 里的真实分类名**, 绝不因为"这次是从荣誉检索式
@@ -4909,20 +5161,31 @@ function Test-BwNameTriad([string]$name, [string]$countryZh, [string]$geo) {
     }
   }
   if (-not $country) { return $false }
+  # 2026-12-18: 名字里的国家必须跟 GPS 反查的国家一致。实测「Town hall, Christchurch City,
+  # New Zealand」的文字解析把新西兰认成德国, 名字「德国的市政厅」靠"德国"自己也能过闸,
+  # 于是错国家的图照样落盘。坐标说哪儿就是哪儿, 对不上就退回候选池。
+  $gcChk = ''
+  try { $gcChk = [string](Get-BwGeoCountry $geo) } catch {}
+  if ($gcChk -and ($country -ne $gcChk)) { return $false }
   if (-not (Test-BwZhNameBody $t $country)) { return $false }
   if (-not (Test-BwZhNameFluent $t $country @())) { return $false }
   # ② 地理：国名之后那一截必须是具体地点，不许一开口就是泛主体。
   $rest = [regex]::Replace($t.Substring($country.Length), '^的', '')
   if (-not $rest) { return $false }
   $city = Get-BwGeoCity $geo
+  # 2026-12-18: 只有「城市级」的中文地名才强制「名字里必须带上」。两条例外:
+  #   ① 拉丁地名(Mallnitz / Curry Village)写不进中文名, 强制等于锁死闸门;
+  #   ② 州/省/县这类大区名(加利福尼亚州、克恩顿州)比作品名里的具体地点粗,
+  #      强制它反而把「美国优胜美地的冰川浮冰」硬改成啰嗦长名。
+  $cityZhOnly = [bool]($city -and ($city -match '^[\u4e00-\u9fa5]{2,6}$') -and
+                        ($city -notmatch '(州|省|县|郡|地区|大区|自治区)$'))
   $geoOk = [bool]($city -and $city.Length -ge 2 -and
                   ($t.IndexOf($city, [StringComparison]::Ordinal) -ge 0))
   if (-not $geoOk) {
     # 2026-11-12 用户「不要每张让我指正」: 页面明写出了具体地点(国家·城市), 名字却没带上,
     # 就是吞掉地名——这是「俄罗斯的火山熔岩」「瑞典绿色的兴奋」的共同病灶。
-    # 原来只挡「泛词开头」, 艺术化作品名直译(绿色的兴奋)会被主体兜底放过。
-    # 现在只要有明确 city 就必须出现, 不再靠主体词蒙混; 交给入库闸的重算线用词典补回地名。
-    if ($city -and $city.Length -ge 2) { return $false }
+    # 现在只对中文地名保留这条硬要求; 拉丁地名不强制(见上), 但仍不许拿泛词当开头。
+    if ($cityZhOnly) { return $false }
     foreach ($g in $script:BwTriadGeneric) {
       if ($rest.StartsWith($g, [StringComparison]::Ordinal)) { return $false }
     }
@@ -5282,8 +5545,10 @@ function Test-BwPoolChineseName([string]$name, [string]$origname, [string]$desc,
   # 2026-11-12 用户「地理位置依靠页面里的坐标来判断」: 有GPS坐标时, Nominatim在线反查优先,
   # 不从英文描述文字里硬抠地名。反查失败再退回文字解析, 最后才用离线坐标表兜底。
   if ($gps) { try { $geo = [string](Get-BwNominatimReverse $gps) } catch {} }
-  if (-not $geo) { try { $geo = [string](Get-BwGeoLabel ((([string]$origname) + ' ' + ([string]$desc) + ' ' + ([string]$cats)))) } catch {} }
+  # 2026-12-18 用户「用页面 GPS 反查具体地名」: 有坐标时, 离线坐标表要排在英文文字解析之前 ——
+  # 实测文字解析把新西兰基督城认成"德国"、把智利丘基卡马塔认成"美国犹他州", 错国家比只到国家更糟。
   if (-not $geo -and $gps) { try { $geo = [string](Get-BwGeoFromCoord $gps) } catch {} }
+  if (-not $geo) { try { $geo = [string](Get-BwGeoLabel ((([string]$origname) + ' ' + ([string]$desc) + ' ' + ([string]$cats)))) } catch {} }
   $check = [string]$name
   if ($geo) {
     $country = ''
@@ -5318,6 +5583,17 @@ function Test-BwPoolChineseName([string]$name, [string]$origname, [string]$desc,
           }
         }
       }
+    }
+    if (-not $ok) {
+      # 2026-12-18 用户「用页面 GPS 反查具体地名」: 判不过就用 GPS 反查出的中文地名把名字补具体,
+      # 再按同一套三要素复判。补出来仍不过才拒。标准一个字没降, 只是让名字有据可写。
+      try {
+        $fixed2 = Repair-BwNameWithGeo $check $geo
+        if ($fixed2 -and (Test-BwNameTriad $fixed2 '' $geo)) {
+          $check = $fixed2; $ok = $true
+          Log ('命名按 GPS 地名补全: ' + $fixed2)
+        }
+      } catch {}
     }
     if ($ok -and $FixedName) { $FixedName.Value = $check }   # 把补过地名/国家的名字回传，落盘与判定同源
     return $ok
@@ -5392,9 +5668,13 @@ function Get-BwGeoFromCoord([string]$gps) {
   $mLon = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([EW])')
   if (-not ($mLat.Success -and $mLon.Success)) { return '' }
   $lat = [double]$mLat.Groups[1].Value
-  if ($mLat.Groups[2].Value -eq 'S') { $lat = -$lat }
+  # 2026-12-18: 只在数值为正时才按方向取反。原来无条件取反, 遇到 "-43.5°S" 这种双负写法
+  # 会翻成北纬 43.5(奥克兰以北海面), 反查必然空 -> 掉到英文文字猜地名(基督城被判成德国)。
+  if ($mLat.Groups[2].Value -eq 'S' -and $lat -gt 0) { $lat = -$lat }
+  elseif ($mLat.Groups[2].Value -eq 'N' -and $lat -lt 0) { $lat = -$lat }
   $lon = [double]$mLon.Groups[1].Value
-  if ($mLon.Groups[2].Value -eq 'W') { $lon = -$lon }
+  if ($mLon.Groups[2].Value -eq 'W' -and $lon -gt 0) { $lon = -$lon }
+  elseif ($mLon.Groups[2].Value -eq 'E' -and $lon -lt 0) { $lon = -$lon }
   if ([math]::Abs($lat) -gt 90 -or [math]::Abs($lon) -gt 180) { return '' }
   # 主要城市代表点：坐标在半径内返回「国家·城市」。半径按城市尺度给，宁小勿大。
   # (lat, lon, 半径度, "国家·城市")
@@ -5473,15 +5753,95 @@ function Get-BwGeoFromCoord([string]$gps) {
 # 在线反查。坐标直接得到中文国家+具体地名(城市/公园/湖/山), 不从描述文字硬抠。
 # 免费无密钥, 限速1次/秒(与Commons 1.5s间隔兼容), 结果缓存到本地JSON不重复请求。
 # 返回格式与 Get-BwGeoFromCoord 一致: "国家" 或 "国家·具体地名"。
+# 2026-12-18 用户「用页面 GPS 反查具体地名」: Nominatim 的 accept-language=zh 会把简体+繁体
+# 两份一起返回, 实测缓存里出现 "荷兰 / 荷蘭·Joure"、"英国;英國·Argyllshire" 这种值 ——
+# 名字里带斜杠, 三要素闸门按国名开头一比就永远对不上, 图全被挡在池外。
+# 这里把一坨并列写法收敛成「国家·地点」两段纯中文, 读缓存和写缓存两边都过一遍。
+function Format-BwGeoName([string]$v) {
+  if (-not $v) { return '' }
+  # 繁体字一级简表(只收会出现在国名/常见地名里的字), 检测与替换共用一份。
+  # 2026-12-18: accept-language=zh 会直接回繁体(实测 Mallnitz -> "奧地利"、基督城 -> "紐西蘭/新西兰"),
+  # 名字必须跟库里的简体国名对得上, 否则三要素闸门按「奥地利」开头一比就不过。只做字级替换。
+  $trad = @{ '奧'='奥'; '國'='国'; '蘭'='兰'; '爾'='尔'; '馬'='马'; '維'='维'; '亞'='亚'; '時'='时';
+    '島'='岛'; '灣'='湾'; '鎮'='镇'; '縣'='县'; '區'='区'; '臺'='台'; '義'='义'; '納'='纳';
+    '羅'='罗'; '門'='门'; '開'='开'; '東'='东'; '豐'='丰'; '陽'='阳'; '陰'='阴'; '聖'='圣';
+    '節'='节'; '點'='点'; '約'='约'; '紅'='红'; '黃'='黄'; '倫'='伦'; '頓'='顿'; '蘇'='苏';
+    '薩'='萨'; '萊'='莱'; '麥'='麦'; '魯'='鲁'; '賓'='宾'; '濟'='济'; '內'='内'; '兩'='两';
+    '韓'='韩'; '華'='华'; '廣'='广'; '寧'='宁'; '紐'='纽'; '鄉'='乡'; '莊'='庄'; '澤'='泽';
+    '壩'='坝'; '灘'='滩'; '嶺'='岭'; '巖'='岩'; '澗'='涧'; '溝'='沟'; '橋'='桥'; '樹'='树';
+    '慶'='庆'; '興'='兴'; '樂'='乐'; '龍'='龙'; '鳳'='凤'; '鷹'='鹰'; '鶴'='鹤'; '龜'='龟';
+    '鐵'='铁'; '銀'='银'; '銅'='铜'; '鋼'='钢'; '舊'='旧'; '萬'='万'; '億'='亿'; '壽'='寿';
+    '寶'='宝'; '崗'='岗'; '廟'='庙'; '觀'='观'; '廳'='厅'; '園'='园'; '圓'='圆'; '圖'='图';
+    '團'='团'; '廠'='厂'; '張'='张'; '強'='强'; '氣'='气'; '漢'='汉'; '滿'='满'; '漁'='渔';
+    '潔'='洁'; '濃'='浓'; '無'='无'; '煙'='烟'; '熱'='热'; '燈'='灯'; '爭'='争'; '牆'='墙';
+    '獎'='奖'; '獸'='兽'; '畫'='画'; '異'='异'; '當'='当'; '監'='监'; '盤'='盘'; '盧'='卢';
+    '眾'='众'; '稅'='税'; '穩'='稳'; '窮'='穷'; '競'='竞'; '筆'='笔'; '築'='筑'; '簡'='简';
+    '織'='织'; '繼'='继'; '續'='续'; '網'='网'; '聲'='声'; '聽'='听'; '肅'='肃'; '腦'='脑';
+    '臉'='脸'; '臨'='临'; '艙'='舱'; '藝'='艺'; '藥'='药'; '處'='处'; '號'='号'; '蟲'='虫';
+    '衛'='卫'; '裝'='装'; '規'='规'; '視'='视'; '親'='亲'; '覺'='觉'; '計'='计'; '訂'='订';
+    '認'='认'; '讓'='让'; '議'='议'; '護'='护'; '變'='变'; '豬'='猪'; '貓'='猫'; '貝'='贝';
+    '負'='负'; '財'='财'; '貨'='货'; '質'='质'; '購'='购'; '費'='费'; '資'='资'; '賞'='赏';
+    '賴'='赖'; '贊'='赞'; '車'='车'; '軍'='军'; '軟'='软'; '較'='较'; '載'='载'; '輪'='轮';
+    '輸'='输'; '轉'='转'; '辦'='办'; '農'='农'; '邊'='边'; '郵'='邮'; '醫'='医'; '針'='针';
+    '鈴'='铃'; '鉛'='铅'; '錄'='录'; '錢'='钱'; '錦'='锦'; '鍵'='键'; '鐘'='钟'; '長'='长';
+    '閃'='闪'; '閉'='闭'; '閱'='阅'; '關'='关'; '陣'='阵'; '階'='阶'; '陸'='陆'; '隊'='队';
+    '隨'='随'; '險'='险'; '隱'='隐'; '雙'='双'; '雜'='杂'; '雞'='鸡'; '離'='离'; '難'='难';
+    '雲'='云'; '電'='电'; '霧'='雾'; '靈'='灵'; '頁'='页'; '項'='项'; '順'='顺'; '須'='须';
+    '預'='预'; '領'='领'; '頭'='头'; '頻'='频'; '顆'='颗'; '題'='题'; '類'='类'; '顯'='显';
+    '風'='风'; '飛'='飞'; '飯'='饭'; '飲'='饮'; '館'='馆'; '駕'='驾'; '駐'='驻'; '騎'='骑';
+    '驗'='验'; '驚'='惊'; '體'='体'; '魚'='鱼'; '鳥'='鸟'; '鳴'='鸣'; '麗'='丽'; '黨'='党';
+    '齊'='齐'; '齒'='齿'
+  }
+  $tradPat = '[' + ([string]::Join('', @($trad.Keys | ForEach-Object { [string]$_ }))) + ']'
+  $out = @()
+  foreach ($p in @(([string]$v) -split '·')) {
+    $s = ([string]$p).Trim()
+    if (-not $s) { continue }
+    $sub = @((($s -split '\s*[/;；|]\s*') | ForEach-Object { ([string]$_).Trim() }) | Where-Object { $_ })
+    if ($sub.Count -gt 1) {
+      # "紐西蘭/新西兰" 这种简繁并列: 优先取不含繁体字的段, 没有简体段才退回第一段
+      $pick = [string]$sub[0]
+      foreach ($x in $sub) { if ([string]$x -notmatch $tradPat) { $pick = [string]$x; break } }
+      $s = $pick
+    }
+    $s = $s.Trim(' ', '，', ',', '、')
+    if ($s) { $out += $s }
+    if ($out.Count -ge 2) { break }
+  }
+  $s = (@($out) -join '·')
+  foreach ($k2 in @($trad.Keys)) { $s = $s.Replace([string]$k2, [string]$trad[$k2]) }
+  return $s
+}
+# 国家码 -> 中文: Nominatim 在某些点上只回 country_code、不回 country(实测新西兰基督城那一点
+# 直接给空), 旧代码于是 return '' -> 落到英文描述文字猜地名, 把新西兰认成德国。
+$script:BwCcZh = @{
+  'nz'='新西兰'; 'au'='澳大利亚'; 'us'='美国'; 'ca'='加拿大'; 'gb'='英国'; 'ie'='爱尔兰';
+  'fr'='法国'; 'de'='德国'; 'at'='奥地利'; 'ch'='瑞士'; 'it'='意大利'; 'es'='西班牙';
+  'pt'='葡萄牙'; 'nl'='荷兰'; 'be'='比利时'; 'dk'='丹麦'; 'se'='瑞典'; 'no'='挪威';
+  'fi'='芬兰'; 'is'='冰岛'; 'pl'='波兰'; 'cz'='捷克'; 'sk'='斯洛伐克'; 'hu'='匈牙利';
+  'ro'='罗马尼亚'; 'bg'='保加利亚'; 'gr'='希腊'; 'hr'='克罗地亚'; 'si'='斯洛文尼亚';
+  'rs'='塞尔维亚'; 'ua'='乌克兰'; 'ru'='俄罗斯'; 'tr'='土耳其'; 'ma'='摩洛哥';
+  'eg'='埃及'; 'za'='南非'; 'ke'='肯尼亚'; 'tz'='坦桑尼亚'; 'et'='埃塞俄比亚';
+  'cn'='中国'; 'jp'='日本'; 'kr'='韩国'; 'in'='印度'; 'np'='尼泊尔'; 'bt'='不丹';
+  'lk'='斯里兰卡'; 'th'='泰国'; 'vn'='越南'; 'la'='老挝'; 'kh'='柬埔寨'; 'mm'='缅甸';
+  'my'='马来西亚'; 'id'='印度尼西亚'; 'ph'='菲律宾'; 'sg'='新加坡'; 'mv'='马尔代夫';
+  'br'='巴西'; 'ar'='阿根廷'; 'cl'='智利'; 'pe'='秘鲁'; 'bo'='玻利维亚'; 'ec'='厄瓜多尔';
+  'co'='哥伦比亚'; 've'='委内瑞拉'; 'mx'='墨西哥'; 'cr'='哥斯达黎加'; 'pa'='巴拿马';
+  'cu'='古巴'; 'gt'='危地马拉'; 'uy'='乌拉圭'; 'py'='巴拉圭'
+}
 function Get-BwNominatimReverse([string]$gps) {
   if (-not $gps) { return '' }
   $mLat = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([NS])')
   $mLon = [regex]::Match([string]$gps, '(-?\d+(?:\.\d+)?)\s*°\s*([EW])')
   if (-not ($mLat.Success -and $mLon.Success)) { return '' }
   $lat = [double]$mLat.Groups[1].Value
-  if ($mLat.Groups[2].Value -eq 'S') { $lat = -$lat }
+  # 2026-12-18: 只在数值为正时才按方向取反。原来无条件取反, 遇到 "-43.5°S" 这种双负写法
+  # 会翻成北纬 43.5(奥克兰以北海面), 反查必然空 -> 掉到英文文字猜地名(基督城被判成德国)。
+  if ($mLat.Groups[2].Value -eq 'S' -and $lat -gt 0) { $lat = -$lat }
+  elseif ($mLat.Groups[2].Value -eq 'N' -and $lat -lt 0) { $lat = -$lat }
   $lon = [double]$mLon.Groups[1].Value
-  if ($mLon.Groups[2].Value -eq 'W') { $lon = -$lon }
+  if ($mLon.Groups[2].Value -eq 'W' -and $lon -gt 0) { $lon = -$lon }
+  elseif ($mLon.Groups[2].Value -eq 'E' -and $lon -lt 0) { $lon = -$lon }
   if ([math]::Abs($lat) -gt 90 -or [math]::Abs($lon) -gt 180) { return '' }
   # 缓存键: 精确到小数点后3位(约100米半径), 同一位置不重复请求
   $key = ('{0:F3},{1:F3}' -f $lat, $lon)
@@ -5493,7 +5853,11 @@ function Get-BwNominatimReverse([string]$gps) {
       if ($raw) {
         $cached = $raw | ConvertFrom-Json
         if ($cached -and $cached.PSObject.Properties.Name -contains $key) {
-          return [string]$cached.$key
+          # 旧缓存里有 "荷兰 / 荷蘭·Joure" 这种毒值, 读出来先规整再用
+          $cv = Format-BwGeoName ([string]$cached.$key)
+          # 2026-12-18: 旧缓存里的拉丁地名(Mallnitz / Curry Village)拼不进中文名, 一律丢弃重查,
+          # 重查时中文地名优先(州/县), 才能给出「奥地利·克恩顿州」这种写得进名字的地点。
+          if ($cv -and ($cv -notmatch '[A-Za-z]')) { return $cv }
         }
       }
     } catch {}
@@ -5502,24 +5866,52 @@ function Get-BwNominatimReverse([string]$gps) {
   $ua = 'MSWallpaperAssistant/2.4.7 (https://github.com/kele551/ms-wallpaper-assistant)'
   $url = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json&accept-language=zh&zoom=14"
   $resp = $null
+  # 2026-11-29: 到点换图期间按剩余时间收手(Nominatim 原来固定 10 秒、每个候选都调一次)
+  $nmTo = Get-BwLeftCap 5
+  if ($nmTo -le 0) { return '' }
   try {
-    # 2026-11-29: 到点换图期间按剩余时间收手(Nominatim 原来固定 10 秒、每个候选都调一次)
-    $nmTo = Get-BwLeftCap 5
-    if ($nmTo -le 0) { return '' }
     Start-Sleep -Milliseconds 1100
     $resp = Invoke-RestMethod -Uri $url -UserAgent $ua -TimeoutSec $nmTo -UseBasicParsing
-  } catch { return '' }
-  if (-not $resp -or -not $resp.address) { return '' }
-  $addr = $resp.address
-  $country = [string]$addr.country
-  if (-not $country) { return '' }
-  # 具体地名优先级: 找最能代表画面位置的专名(公园/湖/山/城市/镇), 排除国家名本身
-  $place = ''
-  foreach ($field in @('national_park','park','nature_reserve','lake','mountain','city','town','village','county','state_district','suburb')) {
-    $v = [string]$addr.$field
-    if ($v -and $v.Trim() -ne '' -and $v.Trim() -ne $country) { $place = $v.Trim(); break }
+  } catch { $resp = $null }
+  $addr = $null
+  if ($resp -and $resp.address) { $addr = $resp.address }
+  # 2026-12-18: z14 会偶发断连(实测新西兰基督城那一点直接报「基础连接已经关闭」), 旧代码在这里
+  # return '' -> 掉到英文文字猜地名, 把新西兰认成德国。放大到 zoom=10 再试一次。
+  if (-not $addr) {
+    try {
+      $nmTo2 = Get-BwLeftCap 5
+      if ($nmTo2 -gt 0) {
+        Start-Sleep -Milliseconds 1100
+        $url2 = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json&accept-language=zh&zoom=10"
+        $r2 = Invoke-RestMethod -Uri $url2 -UserAgent $ua -TimeoutSec $nmTo2 -UseBasicParsing
+        if ($r2 -and $r2.address) { $addr = $r2.address }
+      }
+    } catch {}
   }
+  if (-not $addr) { return '' }
+  $country = Format-BwGeoName ([string]$addr.country)
+  # 有些点只回 country_code(基督城放大后 country 是 "紐西蘭/新西兰", 经清洗已是简体; 个别点两样都缺)。
+  if (-not $country) {
+    $cc = ([string]$addr.country_code).Trim().ToLower()
+    if ($cc -and $script:BwCcZh.ContainsKey($cc)) { $country = [string]$script:BwCcZh[$cc] }
+  }
+  if (-not $country) { return '' }
+  # 具体地名优先级: 找最能代表画面位置的专名(公园/湖/山/城市/镇), 排除国家名本身。
+  # 2026-12-18 补 hamlet/locality/island/region: 山区小村、孤岛这类点原来一个都不命中,
+  # 只剩国家名, 三要素里"具体地点"无从可写。
+  $place = ''
+  $placeLatin = ''
+  foreach ($field in @('national_park','park','nature_reserve','lake','mountain','city','town','village','hamlet','island','locality','county','state_district','state','region','suburb')) {
+    $v = Format-BwGeoName ([string]$addr.$field)
+    if (-not $v -or $v -eq $country) { continue }
+    # 2026-12-18: 中文地名优先 —— 只有中文地名能进中文名(Mallnitz 这种拉丁名拼进去就是中英混排,
+    # 闸门直接拒), 所以宁可用州/县的中文名, 也不拿更精确但写不进名字的拉丁村名。
+    if ($v -match '^[\u4e00-\u9fa5]{2,10}$') { $place = $v; break }
+    if (-not $placeLatin) { $placeLatin = $v }
+  }
+  if (-not $place) { $place = $placeLatin }
   $result = if ($place) { "$country·$place" } else { $country }
+  $result = Format-BwGeoName $result
   # 写缓存(追加而非全量重写, 小文件直接覆盖)
   try {
     $obj = @{}
@@ -5575,19 +5967,60 @@ function Repair-BwNameHead([string]$name, [string]$geo) {
     return $name
   }
   if ($name -match '[，,]') { return $name }
+  # 2026-12-18: 名字开头已经是别的国家(「德国的市政厅」而坐标在新西兰)时, 不要再往前叠国家 ——
+  # 否则拼出「新西兰德国的市政厅」这种怪物, 还能一路混过闸门(实测真出现了)。
+  # 国家冲突原样返回, 交给三要素闸门按坐标国家判掉, 这张图退回候选池。
+  try {
+    if (-not $script:BwTriadCountries) { [void](Test-BwNameTriad '__init__' '' '') }
+    foreach ($cc in $script:BwTriadCountries) {
+      if (([string]$cc -ne $country) -and $name.StartsWith([string]$cc, [StringComparison]::Ordinal)) { return $name }
+    }
+  } catch {}
   $city = Get-BwGeoCity $geo
+  # 2026-12-18: GPS 反查回来的地名常常是拉丁字母(Mallnitz / Curry Village / Linwood-Central-...),
+  # 拼进名字就成了中英混排, 直接被闸门按「含英文字母」拒掉。只有纯中文地名才参与拼名。
+  $cityZh = [bool]($city -and ($city -match '^[\u4e00-\u9fa5]{2,10}$'))
   # 名字自己以城市开头（"纽约市西43街…"）：只在前面补国家，别再叠一遍城市。
-  if ($city -and $city.Length -ge 2 -and $name.StartsWith($city, [StringComparison]::Ordinal)) {
+  if ($cityZh -and $name.StartsWith($city, [StringComparison]::Ordinal)) {
     if (($country.Length + $name.Length) -le 48) { return ($country + $name) }
     return $name
   }
   # 名字里没提城市：补「国家+城市」，比只补国家更像人话（美国旧金山雾中的…站）。
-  if ($city -and $city.Length -ge 2 -and $name.IndexOf($city, [StringComparison]::Ordinal) -lt 0) {
+  if ($cityZh -and $name.IndexOf($city, [StringComparison]::Ordinal) -lt 0) {
     $head = $country + $city
     if (($head.Length + $name.Length) -le 48) { return ($head + $name) }
   }
   if (($country.Length + $name.Length) -le 48) { return ($country + $name) }
   return $name
+}
+# 2026-12-18 用户「用页面 GPS 反查具体地名」: 闸门判不过时, 拿 GPS 反查出来的中文地名
+# 把名字补具体(「奥地利的山峦」-> 「奥地利克恩顿州的山峦」), 再按同一套三要素复判。
+# 只在反查给出中文地名时动手; 拉丁地名(Mallnitz/Curry Village)不进中文名, 直接放弃。
+function Repair-BwNameWithGeo([string]$name, [string]$geo) {
+  if (-not $name -or -not $geo) { return '' }
+  $country = [string](Get-BwGeoCountry $geo)
+  $city = [string](Get-BwGeoCity $geo)
+  if (-not $country) { return '' }
+  if (-not ($city -and ($city -match '^[\u4e00-\u9fa5]{2,10}$'))) { return '' }
+  if ($name.IndexOf($city, [StringComparison]::Ordinal) -ge 0) { return '' }
+  $rest = $name
+  $strip = ''
+  if ($rest.StartsWith($country, [StringComparison]::Ordinal)) { $strip = $country }
+  else {
+    try {
+      foreach ($cc in $script:BwTriadCountries) {
+        if ($rest.StartsWith([string]$cc, [StringComparison]::Ordinal) -and ([string]$cc).Length -gt $strip.Length) { $strip = [string]$cc }
+      }
+    } catch {}
+  }
+  if ($strip) { $rest = $rest.Substring($strip.Length) }
+  $rest = $rest.TrimStart('的', '，', ',', '、', '；', ';', '：', ':', ' ')
+  if (-not $rest) { return '' }
+  $out = $country + $city + '的' + $rest
+  if ($out.Length -gt 46) { return '' }
+  if ($out -match '[A-Za-z<>\\]|…') { return '' }
+  if ($out -eq $name) { return '' }
+  return $out
 }
 # 老图的内嵌介绍（zhdesc）就是页面自己那句话，比离线词典更具体。这里把它整理成名字：
 # 去掉开头/句末的日期与时刻（拍摄日已经在底部署名行写着），补上国家，过同一套闸门。
@@ -6823,6 +7256,18 @@ function Get-BwCommonsCandidates([string]$kw) {
     # deepcategory 精选池: Wikimedia 搜索已保证图片在分类树里, 不再要求图片自己挂父类标签
     if (-not $honorVal -and $kw -eq '精选自然') { $honorVal = 'Commons 精选自然' }
     if (-not $honorVal -and $kw -eq '精选建筑') { $honorVal = 'Commons 精选建筑' }
+    # 2026-12-18 修: 上面两条写死只认「精选自然/精选建筑」, 而这次扩到 18 条评审词后,
+    # 精选风景/山脉/湖泊/日落/海岸/森林、优质风景/山脉/湖泊/日落/山谷/瀑布/海岸/雪景、
+    # 优质楼宇/城堡、精选桥梁 这些检索式命中的图, 页面分类叫 "Featured pictures of mountains"
+    # 而不是 "Winners of Wiki Loves X", Get-BwHonorLabel 认不出来 -> 被下一行当成
+    # 「页面无真实获奖分类」挡掉。实测「精选风景」50 张过完其它闸还剩 12 张、最终候选 0 张。
+    # 评审池(Featured/Quality)本身就是社群评审结果, 按检索式类型直接给标识。
+    if (-not $honorVal -and $hq) {
+      if ($hq -match '(?i)Featured pictures?') { $honorVal = 'Commons 精选' }
+      elseif ($hq -match '(?i)Quality images?') { $honorVal = 'Commons 优质' }
+      elseif ($hq -match '(?i)Pictures of the Year') { $honorVal = 'Commons 年度图片' }
+      elseif ($hq -match '(?i)Winners of Wiki Loves') { $honorVal = 'Commons 获奖' }
+    }
     if ($hq -and -not $honorVal) {
       Log ('荣誉池命中但页面无真实获奖分类, 不入池: ' + ([string]$p.title -replace '^File:', ''))
       continue
@@ -7032,6 +7477,18 @@ function Get-BwPicsumCandidates([string]$kw) {
     # deepcategory 精选池: Wikimedia 搜索已保证图片在分类树里, 不再要求图片自己挂父类标签
     if (-not $honorVal -and $kw -eq '精选自然') { $honorVal = 'Commons 精选自然' }
     if (-not $honorVal -and $kw -eq '精选建筑') { $honorVal = 'Commons 精选建筑' }
+    # 2026-12-18 修: 上面两条写死只认「精选自然/精选建筑」, 而这次扩到 18 条评审词后,
+    # 精选风景/山脉/湖泊/日落/海岸/森林、优质风景/山脉/湖泊/日落/山谷/瀑布/海岸/雪景、
+    # 优质楼宇/城堡、精选桥梁 这些检索式命中的图, 页面分类叫 "Featured pictures of mountains"
+    # 而不是 "Winners of Wiki Loves X", Get-BwHonorLabel 认不出来 -> 被下一行当成
+    # 「页面无真实获奖分类」挡掉。实测「精选风景」50 张过完其它闸还剩 12 张、最终候选 0 张。
+    # 评审池(Featured/Quality)本身就是社群评审结果, 按检索式类型直接给标识。
+    if (-not $honorVal -and $hq) {
+      if ($hq -match '(?i)Featured pictures?') { $honorVal = 'Commons 精选' }
+      elseif ($hq -match '(?i)Quality images?') { $honorVal = 'Commons 优质' }
+      elseif ($hq -match '(?i)Pictures of the Year') { $honorVal = 'Commons 年度图片' }
+      elseif ($hq -match '(?i)Winners of Wiki Loves') { $honorVal = 'Commons 获奖' }
+    }
     if ($hq -and -not $honorVal) {
       Log ('荣誉池命中但页面无真实获奖分类, 不入池: ' + ([string]$p.title -replace '^File:', ''))
       continue
@@ -7139,6 +7596,9 @@ function Get-BwRotPool {
   if ($m -eq 'bing')    { return @(Get-BwBingAll) }               # 必应模式 -> 只必应库
   if ($m -eq 'commons') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
   if ($m -eq 'picsum')  { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+  # 2026-12-18 用户「精选还是要存在，其他模式不变」: 精选是第五个模式, 独立轮自己那个库;
+  # 原来四个模式(聚焦/必应/万象/随拍)的名字与行为一个字都不动。
+  if ($m -eq 'wallhaven') { return @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
   return @()
 }
 # 一张图真的换到桌面了 -> 记进它所属源名下的 rot 表(老图回收靠它算间隔)。
@@ -7221,6 +7681,11 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
   if ($global:BWDry) {
     Log ('试运行: 本应抓取 ' + [string]$def.Name + ' 图(最多 ' + $count + ' 张), 不发请求、不下载、不写账本')
     return @()
+  }
+  # 2026-12-18 Wallhaven 走自己的取图路径: 它的详情页没有规范地理描述、也没有拍摄日期,
+  # 硬塞进 Commons 那条流(Fetch-BwCommonsPage + 中文名闸门 + 拍摄日闸门)会一张都进不来。
+  if ($key -eq 'wallhaven') {
+    return @(Invoke-BwWallhavenFetch -count $count -Quiet:$Quiet -Force:$Force -IgnoreCap:$IgnoreCap -MaxTries $MaxTries -MaxSeconds $MaxSeconds)
   }
   try {
     $c = Get-BwConfig
@@ -7611,7 +8076,302 @@ function Invoke-BwSrcFetch([string]$key, [int]$count, [switch]$Quiet, [switch]$F
   }
 }
 # 逐源抓取: 每个源各自独立, 谁失败都不影响谁。
-# [暂未启用 —— 等合适的图源] Get-BwSourceDefs 是空表时, 这里就是个空循环(不发任何请求)。
+# ======== Wallhaven 图源 (2026-12-18 接入) ========
+# 关键词: 面板里存一行, 用英文(它的 q 参数只认英文); 名字另由 Get-BwWallhavenCn 转中文。
+function Get-BwWallhavenKeywords([psobject]$c) {
+  $raw = ''
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_kw']) { $raw = [string]$c.src_wallhaven_kw } } catch { $raw = '' }
+  if (-not $raw.Trim()) { $raw = [string](Get-BwSrcDef 'wallhaven').DefaultKw }
+  # 注意: Format-BwSrcKeywords 只做清洗/截断, **不拆词**, 返回的是一条逗号串;
+  # 必须自己 -split ',' 拆成关键词数组(和其它源 3946 行同一口径)。不拆就会把整串当 q 送出去,
+  # Wallhaven 按整句匹配 -> total=0(2026-12-18 实测踩过)。
+  $txt = [string](Format-BwSrcKeywords $raw)
+  $kws = @($txt -split ',' | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
+  if ($kws.Count -le 0) { $kws = @('landscape') }
+  return @($kws)
+}
+# 英文关键词 -> 中文主题词(只收对得上的; 名字必须中文, 不能让 abc 顶上去)。
+# 精确命中优先, 再按包含匹配(关键词常是 "mountain photography" 这种两词组合)。
+function Get-BwWallhavenCn([string]$kw) {
+  $t = ([string]$kw).ToLower().Trim()
+  $map = @{
+    'landscape'='风景'; 'scenery'='风景'; 'nature'='自然风光'; 'mountain'='山峦'; 'mountains'='山峦';
+    'lake'='湖泊'; 'river'='河流'; 'forest'='森林'; 'woods'='森林'; 'waterfall'='瀑布';
+    'desert'='沙漠'; 'coast'='海岸'; 'ocean'='海岸'; 'sea'='海岸'; 'beach'='海岸';
+    'autumn'='秋色'; 'fall'='秋色'; 'winter'='冬雪'; 'snow'='雪景'; 'spring'='春色';
+    'sunrise'='晨光'; 'sunset'='暮色'; 'night'='夜景'; 'city'='城市'; 'cityscape'='城市天际线';
+    'sky'='天空'; 'clouds'='云海'; 'cloud'='云海'; 'canyon'='峡谷'; 'island'='海岛';
+    'cave'='洞穴'; 'field'='田野'; 'grass'='草原'; 'fog'='雾景'; 'storm'='风暴'
+  }
+  if ($map.ContainsKey($t)) { return [string]$map[$t] }
+  foreach ($k in @('landscape','nature','mountain','lake','river','forest','waterfall','desert','coast','ocean','beach','autumn','winter','snow','sunrise','sunset','night','city','canyon','island','field','fog')) {
+    if ($t -match ('\b' + $k + '\b')) { return [string]$map[$k] }
+  }
+  return ''
+}
+# 候选: Wallhaven 公开 API(免 Key, SFW)。返回 data[] 里 id/path/尺寸/体积/上传时间/标签。
+# 排序用 favorites(收藏量高 = 观感好的那种大片)。**不能用 toplist**: 那一档要登录账号的
+# API Key, 匿名请求整页 0 结果(2026-12-18 实测踩过, 日志只报"连续 3 页无结果")。
+function Get-BwWallhavenCandidates([string]$kw, [int]$page) {
+  if ($page -lt 1) { $page = 1 }
+  $api = 'https://wallhaven.cc/api/v1/search?atleast=3840x2160&ratios=16x9&categories=100&purity=100&sorting=favorites&order=desc&page=' + $page
+  if ($kw) { $api = $api + '&q=' + [uri]::EscapeDataString($kw) }
+  $txt = Get-BwText $api 20
+  if (-not $txt) { Log ('Wallhaven 接口无返回(网络/代理): ' + $api) 'WARN'; return @() }
+  try { $j = $txt | ConvertFrom-Json } catch {
+    Log ('Wallhaven 接口返回非 JSON: ' + ([string]$txt).Substring(0, [Math]::Min(120, ([string]$txt).Length))) 'WARN'
+    return @()
+  }
+  if (-not ($j -and $j.data)) {
+    Log ('Wallhaven 接口无 data 字段: ' + ([string]$txt).Substring(0, [Math]::Min(160, ([string]$txt).Length))) 'WARN'
+    return @()
+  }
+  $out = @()
+  foreach ($d in @($j.data)) {
+    try {
+      if (-not $d.id -or -not $d.path) { continue }
+      $tagNames = @()
+      foreach ($tg in @($d.tags)) { try { if ($tg -and $tg.name) { $tagNames += [string]$tg.name } } catch {} }
+      $tags = ($tagNames -join ', ')
+      $out += [PSCustomObject]@{
+        id       = [string]$d.id
+        url      = [string]$d.path
+        link     = 'https://wallhaven.cc/w/' + [string]$d.id
+        title    = (([string]$d.id + ' ' + $tags).Trim())
+        tags     = $tags
+        w        = [int]$d.dimension_x
+        h        = [int]$d.dimension_y
+        size     = [long]$d.file_size
+        fav      = [int]$d.favorites
+        views    = [int]$d.views
+        uploaded = [string]$d.created_at
+      }
+    } catch {}
+  }
+  return @($out)
+}
+# 详情接口才有 tags(搜索接口的 tags 是空的)。一次请求拿到标签, 两用:
+# ① 挡掉 CG/插画(用户只要真实地理实拍, "每日精选"那种); ② 给中文命名提供地名与主体依据。
+function Get-BwWallhavenDetail([string]$id) {
+  if (-not $id) { return $null }
+  $api = 'https://wallhaven.cc/api/v1/w/' + [uri]::EscapeDataString($id)
+  $txt = Get-BwText $api 15
+  if (-not $txt) { return $null }
+  try { $j = $txt | ConvertFrom-Json } catch { return $null }
+  if (-not ($j -and $j.data)) { return $null }
+  $names = @()
+  foreach ($t in @($j.data.tags)) { try { if ($t -and $t.name) { $names += [string]$t.name } } catch {} }
+  return [PSCustomObject]@{ tags = ($names -join ', '); data = $j.data }
+}
+# 实拍判定: 标签里出现数字绘画/3D/插画这类词就不是照片。
+# 2026-12-18 实测: 即使用 "landscape photography" 检索, general 分类里仍混着 3D 渲染小镇、
+# 赛博朋克城市、拼接山景(约每 5 张 1 张)。Wallhaven 原图已被剥掉 EXIF(实拍图也查不到机型),
+# 所以不能靠 EXIF 判, 只能看标签。判不了(标签为空)就放行, 宁可放过不误杀。
+function Test-BwWallhavenPhoto([string]$tags) {
+  if (-not ([string]$tags).Trim()) { return $true }
+  $t = ([string]$tags).ToLower()
+  $cg = '\b(digital art|digital 3d|3d|3d render|cg|cgi|render|rendering|illustration|concept art|fantasy|anime|cartoon|painting|drawing|vector art|photoshop|photo manipulation|photomanipulation|surreal|cyberpunk|game art|unreal engine|blender|octane|matte painting|fractal|abstract)\b'
+  # 2026-12-18 用户「代理的这个图片，没有什么要过滤的吗」: AI 生成图在 Wallhaven 也会混进
+  # general 分类, 看着像实拍但一张都不是真的。这类必须靠标签挡, 不能靠眼看。
+  $ai = '\b(ai generated|ai-generated|ai art|aiart|generative art|stable diffusion|midjourney|dall-e|dalle|neural network|prompt)\b'
+  if ($t -match $cg) { return $false }
+  if ($t -match $ai) { return $false }
+  return $true
+}
+# 认可度门槛(用户要的"认可度高"): Wallhaven 每张图都带收藏数与浏览数, 这是全站用户投票的结果。
+# 实测 sorting=favorites 下第 1 页收藏 315~761、第 5 页 118~132, 所以 120 这个门槛不会白丢图,
+# 只是把以后翻到更深页、或换检索词时掉到低分区的图挡在外面。
+function Get-BwWallhavenMinFav([psobject]$c) {
+  $v = 120
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_min_fav'] -and $c.src_wallhaven_min_fav) { $v = [int]$c.src_wallhaven_min_fav } } catch {}
+  if ($v -lt 0) { $v = 0 }
+  return $v
+}
+function Get-BwWallhavenMaxMB([psobject]$c) {
+  $v = 30
+  try { if ($c -and $c.PSObject.Properties['src_wallhaven_max_mb'] -and $c.src_wallhaven_max_mb) { $v = [int]$c.src_wallhaven_max_mb } } catch {}
+  if ($v -le 0) { $v = 30 }
+  return $v
+}
+# 下载刻意**不传 -TotalDeadline**: 那条路走 Get-BwBytes(Proxy=$null 直连), wallhaven 会挂死;
+# 不传时走 Invoke-WebRequest(跟随系统代理), 实测 3 张 3 成。
+function Invoke-BwWallhavenFetch([int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap, [int]$MaxTries = 0, [int]$MaxSeconds = 0) {
+  $out = @()
+  $key = 'wallhaven'
+  $def = Get-BwSrcDef $key
+  if (-not $def) { return @() }
+  if ($global:BWDry) { Log ('试运行: 本应抓取 ' + [string]$def.Name + ' 图, 不发请求、不下载'); return @() }
+  try {
+    $c = Get-BwConfig
+    if (-not (Get-BwSrcEnabled $c $key)) { Log ([string]$def.Name + ' 源已关闭(设置里可开), 跳过'); return @() }
+    $dir = Get-BwSrcDir $c $key
+    if (-not $dir) { Log ([string]$def.Name + ' 源没有配置库目录, 跳过'); return @() }
+    [void](New-BwDir $dir)
+    $now = Get-Date
+    $all = Get-BwSrcRecs
+    $rec = Get-BwSrcRec $all $key
+    $cap = Get-BwSrcCap $c $key
+    $have = @(Get-BwSrcFiles $dir)
+    if (($cap -gt 0) -and ($have.Count -ge $cap) -and (-not $IgnoreCap)) {
+      Log ([string]$def.Name + ' 源库已满(' + $have.Count + '/' + $cap + ' 张), 不再补货, 源池留着慢慢用')
+      return @()
+    }
+    if (-not ($c.auto_fetch -or $Force -or ($have.Count -eq 0))) {
+      Log ([string]$def.Name + ' 源跳过: 自动补新图关着, 且库里已有 ' + $have.Count + ' 张(不动现有这些图)')
+      return @()
+    }
+    $haveKeys = @{}
+    foreach ($f in $have) { $k = Get-BwNameKey $f.Name; if ($k) { $haveKeys[[string]$k] = $true } }
+    $seenMap = Get-BwSrcMap $rec 'seen'
+    $seen = @{}
+    foreach ($p in @($seenMap.Keys)) { $seen[[string]$p] = $true }
+    $bypassDay = ($have.Count -lt $global:BWSrcLowWater)
+    if ($bypassDay) { Log ([string]$def.Name + ' 库仅 ' + $have.Count + ' 张(低于低水位 ' + $global:BWSrcLowWater + '), 紧急补货不受每日额度限制') }
+    $allow = Get-BwFetchAllow $c $rec $count -IgnoreDailyCap:$bypassDay
+    if ($allow -le 0) { Log ([string]$def.Name + ' 本轮每日额度已用完, 不再取图'); return @() }
+    $limit = [Math]::Min($count, [Math]::Max($allow, 1))
+    $kws = @(Get-BwWallhavenKeywords $c)
+    $ki = 0
+    try { $ki = [int]$rec.kw_i } catch { $ki = 0 }
+    if ($ki -lt 0 -or $ki -ge $kws.Count) { $ki = 0 }
+    $page = 1
+    try { if ($rec.PSObject.Properties['wh_page']) { $page = [int]$rec.wh_page } } catch { $page = 1 }
+    if ($page -lt 1) { $page = 1 }
+    # 单轮尝试上限: 一页 24 张, 门槛筛掉的不会太多; 默认按"要几张翻 4 倍"给, 并尊重调用方的 MaxTries。
+    $maxTry = $limit * 4
+    if ($MaxTries -gt 0 -and $MaxTries -lt $maxTry) { $maxTry = $MaxTries }
+    if ($maxTry -lt 8) { $maxTry = 8 }
+    $deadline = $null
+    if ($MaxSeconds -gt 0) { $deadline = $now.AddSeconds($MaxSeconds) }
+    $gate = Get-BwSrcGate $c $key
+    $toSec = 90
+    try { if ($c.src_timeout_sec) { $toSec = [int]$c.src_timeout_sec } } catch { $toSec = 90 }
+    $ok = 0; $skip = 0; $fail = 0; $tries = 0; $qskip = 0; $toStreak = 0
+    $emptyPages = 0
+    while (($ok -lt $limit) -and ($tries -lt $maxTry)) {
+      if ($deadline -and ((Get-Date) -ge $deadline)) { Log ([string]$def.Name + ' 到时限(' + $MaxSeconds + ' 秒)收手, 已新增 ' + $ok); break }
+      $kw = [string]$kws[$ki]
+      if (-not $Quiet) { Write-Host ('    [精选壁纸] 检索 "' + $kw + '" 第 ' + $page + ' 页') -ForegroundColor DarkGray }
+      $cands = @(Get-BwWallhavenCandidates $kw $page)
+      if ($cands.Count -le 0) {
+        $emptyPages++
+        if ($emptyPages -ge 3) { $pxHint = ''; try { if (-not (Get-BwSystemProxyObj)) { $pxHint = '；当前系统代理没开, 这个源要靠代理才连得上' } } catch {}; Log ([string]$def.Name + ' 连续 ' + $emptyPages + ' 页无结果(网络或接口异常, 不影响其它源)' + $pxHint) 'WARN'; break }
+        $ki = ($ki + 1) % $kws.Count
+        $page = 1
+        continue
+      }
+      $emptyPages = 0
+      foreach ($cd in $cands) {
+        if (($ok -ge $limit) -or ($tries -ge $maxTry)) { break }
+        if ($deadline -and ((Get-Date) -ge $deadline)) { break }
+        $tries++
+        $token = Get-BwSrcKeyToken $key ([string]$cd.id)
+        if ($seen.ContainsKey([string]$token) -or $haveKeys.ContainsKey([string]$token)) { $skip++; continue }
+        # 认可度硬闸(2026-12-18 用户「这个图片没有什么要过滤的吗」): 收藏数不够的直接不要,
+        # 同时挡掉超大原图(30MB 以上下载慢、还容易断)。两道闸都在详情请求之前, 不浪费一次请求。
+        $minFav = 0; $maxMB = 30
+        try { $minFav = Get-BwWallhavenMinFav $c; $maxMB = Get-BwWallhavenMaxMB $c } catch {}
+        $favN = 0; try { $favN = [int]$cd.fav } catch { $favN = 0 }
+        if (($minFav -gt 0) -and ($favN -lt $minFav)) {
+          Log ('精选壁纸 跳过认可度不足: ' + [string]$cd.id + ' 收藏 ' + $favN + ' < 门槛 ' + $minFav + ', 不影响其它图源')
+          $qskip++; $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); $seen[[string]$token] = $true
+          continue
+        }
+        $szMB = 0.0
+        try { if ($cd.size) { $szMB = [double]$cd.size / 1048576.0 } } catch {}
+        if (($maxMB -gt 0) -and ($szMB -gt $maxMB)) {
+          Log ('精选壁纸 跳过过大原图: ' + [string]$cd.id + ' ' + [string]::Format('{0:N1}', $szMB) + 'MB > ' + $maxMB + 'MB')
+          $qskip++; $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); $seen[[string]$token] = $true
+          continue
+        }
+        # 详情: 搜索接口不给 tags, 单独取一次 —— 先挡非实拍, 再拿地名/主体去命名。
+        $tagsTxt = ''
+        try {
+          $dt = Get-BwWallhavenDetail ([string]$cd.id)
+          if ($dt) { $tagsTxt = [string]$dt.tags }
+        } catch { $tagsTxt = '' }
+        if (-not (Test-BwWallhavenPhoto $tagsTxt)) {
+          Log ('精选壁纸 跳过非实拍(CG/插画): ' + [string]$cd.id + ' [' + $tagsTxt + ']')
+          $qskip++; $skip++
+          $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+          $seen[[string]$token] = $true
+          continue
+        }
+        $nameSource = $tagsTxt
+        if (-not $nameSource) { $nameSource = [string]$cd.tags }
+        # 名字: tags 里认出地名就「国家·地点 + 主体」, 认不出退到关键词的中文主题词, 兜底「风景」。
+        $subj = ''
+        try {
+          $geo = ''
+          try { $geo = [string](Get-BwGeoLabel $nameSource) } catch { $geo = '' }
+          $body = ''
+          try { $body = [string](Get-BwSubjectName $nameSource 'nature') } catch { $body = '' }
+          if (-not $body) { $body = Get-BwWallhavenCn $kw }
+          if (-not $body) { $body = '风景' }
+          # 主体句里已经带了国家(如 "瑞士夜色中的银河星空")就不再拼国家, 否则会出
+          # "瑞士瑞士夜色中的银河星空" / "美国·纽约美国纽约的城市天际线航拍" 这种重名。
+          if ($geo) {
+            $g0 = ([string]$geo -split '[·・]')[0]
+            if ($g0 -and ($body -match [regex]::Escape($g0))) { $subj = $body } else { $subj = $geo + $body }
+          } else { $subj = $body }
+        } catch { $subj = '' }
+        if (-not $subj) { $subj = Get-BwWallhavenCn $kw }
+        if (-not $subj) { $subj = '风景' }
+        # 拍摄日: Wallhaven 不给 EXIF 拍摄日, 用上传日(created_at)兜底, 只当文件名日期缀与元数据 date。
+        $shotDay = ''
+        $mm = [regex]::Match([string]$cd.uploaded, '^(\d{4}-\d{2}-\d{2})')
+        if ($mm.Success) { $shotDay = $mm.Groups[1].Value } else { $shotDay = (Get-Date -Format 'yyyy-MM-dd') }
+        $path = Join-Path $dir (Get-BwSrcName $key $token ([string]$cd.title) ([string]$cd.url) $subj $shotDay)
+        $m = @{ date=$shotDay; shot_date=$shotDay; added_date=(Get-Date -Format 'yyyy-MM-dd');
+                title=[string]$cd.title; copyright='Wallhaven'; author=''; camera='';
+                origname=[string]$cd.title; desc=[string]$cd.tags; cats='';
+                gps=''; expo=''; uploaded=[string]$cd.uploaded;
+                zhname=$subj; zhdesc=''; caption_version='2'; honor='';
+                source_type=[string]$def.Name; source_url=[string]$cd.url; source_link=[string]$cd.link }
+        $got = Save-BwFile -urls @([string]$cd.url) -path $path -meta $m -MaxBytes $global:BWSrcMaxBytes `
+                  -TimeoutSec $toSec -MinWidth ([int]$gate.MinWidth) -MinAspect ([double]$gate.MinAspect) -MaxAspect ([double]$gate.MaxAspect) -Crop169MinWidth ([int]$gate.Crop169MinWidth)
+        $dlSt = [string]$global:BWLastDlStatus
+        if ($got) {
+          $ok++; $toStreak = 0
+          $out += $path
+          $seenMap[[string]$token] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+          $seen[[string]$token] = $true
+          $haveKeys[[string]$token] = $true
+          if (-not $Quiet) { Write-Host ('    OK  [' + [string]$def.Name + '] ' + (Split-Path $path -Leaf) + '  ' + (Get-BwImageDim $path)) -ForegroundColor Green }
+        } elseif (@('toosmall','aspect','toobig','blur','phone','scan') -contains $dlSt) {
+          $qskip++; $skip++
+          if (-not $Quiet) { Write-Host ('    跳过 [' + [string]$def.Name + '] ' + $dlSt + ' ' + [string]$cd.title) -ForegroundColor DarkGray }
+        } elseif ($dlSt -eq 'timeout') {
+          $fail++; $toStreak++
+          if ($toStreak -ge 2) {
+            $rec.to_streak = $toStreak
+            $rec.slow_until = $now.AddMinutes($global:BWSrcSlowMinutes).ToString('yyyy-MM-dd HH:mm:ss')
+            Log ([string]$def.Name + ' 连续 ' + $toStreak + ' 张下载超时 -> 本轮不再取它, 退避 ' + $global:BWSrcSlowMinutes + ' 分钟') 'WARN'
+            break
+          }
+        } else { $fail++; $toStreak = 0 }
+        Start-Sleep -Milliseconds 350
+      }
+      $page++
+      if ($page -gt 5) { $page = 1; $ki = ($ki + 1) % $kws.Count }
+    }
+    $rec.kw_i = $ki
+    try { $rec | Add-Member -NotePropertyName wh_page -NotePropertyValue $page -Force } catch {}
+    $rec.to_streak = $toStreak
+    Set-BwSrcMap $rec 'seen' $seenMap $global:BWSrcSeenMax
+    Update-BwFetchStats $rec $ok $skip $fail $tries $true $now | Out-Null
+    Save-BwSrcRecs $all
+    $extra = ''
+    if ($qskip -gt 0) { $extra += ', 画质/比例门槛筛掉 ' + $qskip + ' 张' }
+    if ($deadline) { $extra += ', 到时限收手' }
+    Log ([string]$def.Name + ' 抓取: 新增' + $ok + ' 跳过' + $skip + ' 失败' + $fail + $extra)
+    if (-not $Quiet) { Write-Host ('  完成 [' + [string]$def.Name + ']: 新增 ' + $ok + ', 已存在 ' + $skip + ', 失败 ' + $fail + $extra) }
+    return @($out)
+  } catch {
+    Log ([string]$def.Name + ' 源抓取异常(不影响其它源与换图): ' + $_.Exception.Message) 'WARN'
+    return @($out)
+  }
+}
 function Invoke-BwAllSrcFetch([int]$count, [switch]$Quiet, [switch]$Force, [switch]$IgnoreCap) {
   $out = @()
   if ($count -le 0) { return $out }
@@ -8526,6 +9286,7 @@ function Get-BwNextWall($s) {
     $mode = Get-BwMode
     $libAll = if ($mode -eq 'commons') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
               elseif ($mode -eq 'picsum') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+              elseif ($mode -eq 'wallhaven') { @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
               else { @(Get-BwSpotlightAll) }
     $libCount = $libAll.Count
     $recover = ($libCount -eq 0)
@@ -8620,7 +9381,7 @@ function Invoke-BwSwap($s, [DateTime]$now, [string]$why) {
   try {
     $swMode = Get-BwMode
     if ($swMode -ne 'bing') {
-      $swTag = switch ($swMode) { 'focus' {'聚焦库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+      $swTag = switch ($swMode) { 'focus' {'聚焦库'} 'commons' {'万象库'} 'picsum' {'随拍库'} 'wallhaven' {'精选库'} default {'本模式库'} }
       [void](Invoke-BwPoolMaintain $s $swMode $swTag -NoRefill)
     }
   } catch { Log ('换图后图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
@@ -9716,7 +10477,7 @@ function Invoke-BwBackfill($s) {
   # 只属于必应/聚焦模式(那两个池子里有必应图)。万象/随拍模式连定时巡检都不许碰它,
   # 否则人在随拍模式, 后台照样悄悄下几十张必应老图。
   $m0 = Get-BwMode
-  if ($m0 -eq 'commons' -or $m0 -eq 'picsum') { return }
+  if ($m0 -eq 'commons' -or $m0 -eq 'picsum' -or $m0 -eq 'wallhaven') { return }
   if (-not $s) { $s = Get-BwState }
   $c = Get-BwConfig
   $today = Get-Date
@@ -10069,6 +10830,7 @@ function Get-BwSwapLeft($s, $c) {
     $files = @()
     if ($m -eq 'commons') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
     elseif ($m -eq 'picsum') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+    elseif ($m -eq 'wallhaven') { $files = @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
     elseif ($m -eq 'bing') { $files = @(Get-ChildItem -LiteralPath $c.bing_save_dir -Filter *.jpg -ErrorAction SilentlyContinue) }
     else { $files = @(Get-BwSpotlightAll) }
     $seen = @{}
@@ -10167,6 +10929,7 @@ function Get-BwModePoolFiles([psobject]$c, [string]$mode) {
       'focus'   { $out = @(Get-ChildItem -LiteralPath ([string]$c.spotlight_save_dir) -Filter *.jpg -File -ErrorAction SilentlyContinue) }
       'commons' { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'commons')) }
       'picsum'  { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'picsum')) }
+      'wallhaven' { $out = @(Get-BwSrcFiles (Get-BwSrcDir $c 'wallhaven')) }
     }
   } catch {}
   return $out
@@ -10185,6 +10948,7 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     'bing'    { $seenDir = Join-Path ([string]$c.bing_save_dir) '已看过' }
     'commons' { $seenDir = Join-Path (Get-BwSrcDir $c 'commons') '已看过' }
     'picsum'  { $seenDir = Join-Path (Get-BwSrcDir $c 'picsum') '已看过' }
+    'wallhaven' { $seenDir = Join-Path (Get-BwSrcDir $c 'wallhaven') '已看过' }
   }
   if ($seenDir -and (Test-Path -LiteralPath $seenDir)) {
     try {
@@ -10200,13 +10964,14 @@ function Invoke-BwRecycleSwap($s, [psobject]$c, [string]$mode, [double]$sar, [st
     'bing'    { $ownDirs = @([string]$c.bing_save_dir) }
     'commons' { $ownDirs = @((Get-BwSrcDir $c 'commons')) }
     'picsum'  { $ownDirs = @((Get-BwSrcDir $c 'picsum')) }
+    'wallhaven' { $ownDirs = @((Get-BwSrcDir $c 'wallhaven')) }
   }
   # 2026-12-15 用户「切到聚焦模式后，都在去其它图源借图，而不是下载」：
   # 跨库借图从「随时掺进来」改成**最后一道兜底** —— 先单独跑一遍只看本库(-OwnOnly)，
   # 本库真的一张都挑不出来，才允许并别的库。以前在这里直接并库，靠"本库时间往前挪
   # 30 分钟"当优先，别的库有更久没看的图就照样排前面，用户看到的就是"模式没切、图却是别的源的"。
   if (-not $OwnOnly) {
-    foreach ($mo in @('focus', 'bing', 'commons', 'picsum')) {
+    foreach ($mo in @('focus', 'bing', 'commons', 'picsum', 'wallhaven')) {
       if ($mo -eq $mode) { continue }
       try { $allF += @(Get-BwModePoolFiles $c $mo) } catch { Log ('读其它库失败(跳过): ' + $mo + ' ' + $_.Exception.Message) 'WARN' }
     }
@@ -10326,7 +11091,7 @@ function Invoke-BwOnTimeSwap {
     # 且那个随拍 fallthrough 用的 'snapshot' key 根本不存在(源定义只有 commons/picsum)。
     # Get-BwRotPool 已改为按模式返回各自的库, 这里直接用它, 单一真源。
     $mode = Get-BwMode
-    $tag  = switch ($mode) { 'focus' {'聚焦库'} 'bing' {'必应库'} 'commons' {'万象库'} 'picsum' {'随拍库'} default {'本模式库'} }
+    $tag  = switch ($mode) { 'focus' {'聚焦库'} 'bing' {'必应库'} 'commons' {'万象库'} 'picsum' {'随拍库'} 'wallhaven' {'精选库'} default {'本模式库'} }
     # 2026-11-29 用户「看过的图片不会清理吗? 不会补图片吗?」：
     # 到点先整理当前模式库 —— 看过的移进本库「已看过」(可还原), 没看过的不足阈值就后台补新图。
     # 整理只动池子, 不占换图节拍; 出错也只记 WARN, 不影响这次换图。
@@ -10361,7 +11126,9 @@ function Invoke-BwOnTimeSwap {
           $iar = [double]$gd.W / [double]$gd.H
           if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
         }
+        $tSet = Get-Date
         $ok = Set-BwWall $p
+        $setMs = [int]((Get-Date) - $tSet).TotalMilliseconds
         $s.last_wall = $p
         $s.shown = [int]$s.shown + 1
         $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -10373,7 +11140,7 @@ function Invoke-BwOnTimeSwap {
         # 把刚换上的(已进 rot)和其余已用过的图一并从队列剔除, 面板数字即刻真实。
         if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) }
         Save-BwStateKeepFav $s
-        Log ('准时换图(本地零等待, 用时 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒) -> ' + $f.Name + ' [' + $pool.Tag + ']')
+        Log ('准时换图(本地零等待, 用时 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒, 其中设桌面 ' + $setMs + ' ms) -> ' + $f.Name + ' [' + $pool.Tag + ']')
         return $true
       }
     }
@@ -10421,7 +11188,7 @@ function Invoke-BwOnTimeSwap {
     #   ③ 本模式库一张都挑不出来 → 才跨库借
     # BW_LOCAL_ONLY=1（守护超时后的二次跑）整段跳过，保证那一趟一定不联网。
     if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1')) {
-      $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+      $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
       if ($preTag) {
         $preDebounce = $false
         try {
@@ -10508,7 +11275,7 @@ function Invoke-BwOnTimeSwap {
       $global:BWHardDeadline = $swapT0.AddSeconds(20)
       Log ('准时换图: 开始 -> 模式 ' + $mode + '，本地实在一张都没有，才抓本源(硬截止 20 秒)')
       try {
-        $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} default {''} }
+        $ownTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
         if ($ownTag) {
           $lt0 = $null
           try {
@@ -10600,7 +11367,7 @@ function Invoke-BwOnTimeSwap {
     # 2026-12-02 用户「逻辑混乱」：借图只许在本模式库里借，不再跨库串。
     $fbSrcs = @($mode)
     foreach ($fk in $fbSrcs) {
-      $fbName = switch ($fk) { 'focus' {'聚焦'} 'bing' {'必应'} 'commons' {'万象'} 'picsum' {'随拍'} default {[string]$fk} }
+      $fbName = switch ($fk) { 'focus' {'聚焦'} 'bing' {'必应'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {[string]$fk} }
       $fbFiles = @()
       try {
         if ($fk -eq 'bing') { $fbFiles = @(Get-ChildItem -LiteralPath ([string]$c.bing_save_dir) -Filter *.jpg -ErrorAction SilentlyContinue) }
@@ -10644,6 +11411,7 @@ function Invoke-BwOnTimeSwap {
         'bing'    { @([string]$c2.bing_save_dir) }
         'commons' { @((Get-BwSrcDir $c2 'commons')) }
         'picsum'  { @((Get-BwSrcDir $c2 'picsum')) }
+        'wallhaven' { @((Get-BwSrcDir $c2 'wallhaven')) }
         default   { @() }
       }
       $allF = @()
@@ -10756,7 +11524,7 @@ function Invoke-BwCycle {
       if ($c.PSObject.Properties['auto_switch']) { $asw = $c.auto_switch }
       if ($asw -and ([string]$asw.by -eq 'auto') -and ([string]$asw.from) -and ([string]$asw.date -ne $today)) {
         $fromK = [string]$asw.from
-        if (@('focus','bing','commons','picsum') -contains $fromK) {
+        if (@('focus','bing','commons','picsum','wallhaven') -contains $fromK) {
           $rc = Get-Content $global:CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
           $rc | Add-Member -NotePropertyName wallpaper_mode -NotePropertyValue $fromK -Force
           $rc | Add-Member -NotePropertyName bing_only -NotePropertyValue ([bool]($fromK -eq 'bing')) -Force
@@ -10824,7 +11592,7 @@ function Invoke-BwCycle {
     # 否则"独立循环"每天都会被一张必应图打断(用户要求每个源自己轮自己的)。
     # 补漏 Invoke-BwBackfill 照旧跑 —— 它只下载入库, 不切桌面。
     $cycMode = Get-BwMode
-    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
+    if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($cycMode -ne 'wallhaven') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
       $meta = $null
       for ($i = 1; $i -le 4; $i++) {
         $meta = Get-BwMeta 0
@@ -11049,8 +11817,25 @@ $global:BwPanelHtml = @'
   .brand h1{font-size:var(--fs-title);font-weight:650;letter-spacing:.2px}
   .brand p{color:var(--txt-3);font-size:var(--fs-meta);margin-top:2px}
   .top-r{display:flex;align-items:center;gap:var(--sp-2)}
-
   /* 分段控件(当前 / 图库 / 设置) */
+/* ===WX-CSS-BEGIN=== */
+/* 顶栏天气：图标 + 温度 + 天气词 + 城市，一行四个，不占正文空间、不带按钮。
+   数据 Open-Meteo 免 key，地区按本机直连查到的真实网络位置（不走代理）；体感/湿度/风/空气/三日放在悬停提示里。
+   拉不到就整条隐藏，不影响页面其它功能。 */
+.wx-top{display:inline-flex;align-items:center;gap:6px;height:28px;flex:none;
+  font-size:12px;color:var(--txt-2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.wx-top[hidden]{display:none}
+.wx-top .wx-ico{width:18px;height:18px;display:inline-flex;align-items:center;flex:none;color:var(--txt-2)}
+.wx-top .wx-ico svg{width:18px;height:18px;display:block}
+.wx-top b{font-weight:600;color:var(--txt)}
+.wx-top b::after{content:"°";color:var(--txt-3);font-weight:400;margin-left:1px}
+.wx-top #wxCity{color:var(--txt-3)}
+/* ===WX-CSS-END=== */
+
+
+
+
+
   .segbar{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap}
   .seg{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:var(--r-pill);background:var(--card)}
   .seg-btn{height:28px;padding:0 var(--sp-4);border-radius:var(--r-pill);border:0;background:none;
@@ -11484,6 +12269,14 @@ $global:BwPanelHtml = @'
       </div>
     </div>
     <div class="top-r">
+<!-- ===WX-DOM-BEGIN=== -->
+<div class="wx-top" id="wx" hidden>
+  <span class="wx-ico" id="wxIco" aria-hidden="true"></span>
+  <b id="wxTemp">--</b>
+  <span id="wxDesc"></span>
+  <span id="wxCity"></span>
+</div>
+<!-- ===WX-DOM-END=== -->
       <button class="btn ghost icon" id="themeBtn" title="切换明暗" aria-label="切换明暗">
         <svg viewBox="0 0 24 24" id="themeIcon"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>
       </button>
@@ -11556,6 +12349,8 @@ $global:BwPanelHtml = @'
           <div class="card">
             <div class="card-h">
               <h2>更换节奏</h2>
+
+
               <span class="pill ok"><i></i><span id="cycPill">—</span></span>
             </div>
             <!-- 2026-11-06 用户「把图片上时间安排在这里」：换上时间从标题副行挪进本卡。 -->
@@ -11596,6 +12391,7 @@ $global:BwPanelHtml = @'
             <span class="chip lib-chip" data-src="spotlight">聚焦</span>
             <span class="chip lib-chip" data-src="commons">万象</span>
             <span class="chip lib-chip" data-src="picsum">随拍</span>
+            <span class="chip lib-chip" data-src="wallhaven">精选</span>
             <span class="chip lib-chip" data-src="local" id="libLocalChip" style="display:none">本地文件夹</span>
             <button class="btn ghost sm" id="libFav">只看收藏</button>
             <button class="btn ghost sm" id="libOpenDir">打开这个库的文件夹</button>
@@ -11662,6 +12458,7 @@ $global:BwPanelHtml = @'
               <span class="chip" id="modeBing" data-mode="bing" title="只换必应每日一图，一天一张">只换必应</span>
               <span class="chip" id="modeCommons" data-mode="commons" title="只在万象图库里循环">只换万象</span>
               <span class="chip" id="modePicsum" data-mode="picsum" title="只在随拍图库里循环">只换随拍</span>
+              <span class="chip" id="modeWallhaven" data-mode="wallhaven" title="只在精选壁纸图库里循环（Wallhaven 实拍大片）">只换精选</span>
             </div>
           </div>
           <div class="set">
@@ -11769,6 +12566,7 @@ $global:BwPanelHtml = @'
               <div class="capline" id="capRowSpot"><span class="capname">聚焦</span><span class="captrack"><i id="capSpotBar"></i></span><span class="capnum" id="capSpot">—</span></div>
               <div class="capline" id="capRowCommons"><span class="capname">万象</span><span class="captrack"><i id="capCommonsBar"></i></span><span class="capnum" id="capCommons">—</span></div>
               <div class="capline" id="capRowPicsum"><span class="capname">随拍</span><span class="captrack"><i id="capPicsumBar"></i></span><span class="capnum" id="capPicsum">—</span></div>
+              <div class="capline" id="capRowWallhaven"><span class="capname">精选</span><span class="captrack"><i id="capWallhavenBar"></i></span><span class="capnum" id="capWallhaven">—</span></div>
               <div class="capline" id="capRowLocal"><span class="capname">本地</span><span class="captrack"><i id="capLocalBar"></i></span><span class="capnum" id="capLocal">—</span></div>
             </div>
           </div>
@@ -11879,7 +12677,7 @@ $global:BwPanelHtml = @'
   </main>
 
   <footer class="foot">
-    <span>桌面壁纸 · 作者 海风（kele551）　·　<a href="https://github.com/kele551/ms-wallpaper-assistant" target="_blank" rel="noopener">github.com/kele551/ms-wallpaper-assistant</a>　·　所有请求只在本机；本页没有任何外部资源</span>
+    <span>桌面壁纸 · 作者 海风（kele551）　·　<a href="https://github.com/kele551/ms-wallpaper-assistant" target="_blank" rel="noopener">github.com/kele551/ms-wallpaper-assistant</a>　·　所有请求只在本机；本页唯一的对外请求是右上角的天气（Open-Meteo，免 key，只发本机坐标、不携带任何个人数据）</span>
   </footer>
 </div>
 
@@ -12729,7 +13527,7 @@ function render(s){
              : (mode === "picsum") ? (cnt.picsum || 0)
              : (mode === "bing") ? (cnt.bing || 0)
              : (cnt.spotlight || 0);
-  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库" };
+  var LIB_NAME = { focus:"聚焦库", bing:"必应库", commons:"万象库", picsum:"随拍库", wallhaven:"精选库" };
   setText("nextSub", "每 " + fmtCycle(cycMin) + " · 图库 " + libNum + " 张 · 收藏"
     + (s.favCount || 0) + " 张" + (s.local && s.local.count ? (" · 本地 " + s.local.count + " 张") : ""));
 
@@ -12835,9 +13633,10 @@ function render(s){
   var capFallback = (cfg.lib_cap == null ? 200 : cfg.lib_cap);
   capLine("capCommonsBar", "capCommons", cnt.commons, (sc.commons == null ? capFallback : sc.commons), false);
   capLine("capPicsumBar",  "capPicsum",  cnt.picsum,  (sc.picsum  == null ? capFallback : sc.picsum),  false);
+  capLine("capWallhavenBar", "capWallhaven", cnt.wallhaven, (sc.wallhaven == null ? capFallback : sc.wallhaven), false);
   capLine("capLocalBar", "capLocal", local.count, 0, !local.dir);
   /* 当前模式那一行高亮：接替被删掉的「库里有多少」，指明正在轮的是哪个库 */
-  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum" };
+  var capRows = { bing:"capRowBing", focus:"capRowSpot", commons:"capRowCommons", picsum:"capRowPicsum", wallhaven:"capRowWallhaven" };
   for (var ck in capRows) {
     var cel = $(capRows[ck]);
     if (cel) cel.className = "capline" + (ck === mode ? " cur" : "");
@@ -13123,7 +13922,7 @@ function renderHistory(list, curName){
    模式与图库口径对齐 —— 手动切模式、或从图库点一张别的库的图(后端自动归模式),
    图库筛选都跟着切到那个库, 不让"随拍模式里翻着万象的图"这种混搭出现。 */
 function setLibSrcForMode(m){
-  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum" })[m] || m;
+  var want = ({ focus:"spotlight", bing:"bing", commons:"commons", picsum:"picsum", wallhaven:"wallhaven" })[m] || m;
   var chips = document.querySelectorAll(".lib-chip[data-src]");
   var hit = null;
   Array.prototype.forEach.call(chips, function(c){ if (c.getAttribute("data-src") === want) hit = c; });
@@ -13415,11 +14214,11 @@ function curMode(){
   var cfg = (S && S.cfg) || {};
   if (cfg.wallpaper_mode){
     var m = ("" + cfg.wallpaper_mode).toLowerCase();
-    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum") return m;
+    if (m === "focus" || m === "bing" || m === "commons" || m === "picsum" || m === "wallhaven") return m;
   }
   return cfg.bing_only ? "bing" : "focus";
 }
-var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍" };
+var MODE_NAME = { focus:"只换聚焦", bing:"只换必应", commons:"只换万象", picsum:"只换随拍", wallhaven:"只换精选" };
 /* 更换模式: 切过去后端会清空旧队列、按新模式重洗, 并当场换一张 */
 function setMode(m){
   var cur = curMode();
@@ -13436,7 +14235,7 @@ function setMode(m){
     });
   });
 }
-["focus","bing","commons","picsum"].forEach(function(m){
+["focus","bing","commons","picsum","wallhaven"].forEach(function(m){
   var el = $("mode" + m.charAt(0).toUpperCase() + m.slice(1));
   if (el) el.addEventListener("click", function(){ setMode(m); });
 });
@@ -13768,6 +14567,239 @@ html[data-accent]{--accent-soft:color-mix(in srgb,var(--accent) 14%,transparent)
   window.__uiTheme={mode:mode,accent:acc,setMode:setMode,setAccent:setAcc};
 })();
 </script>
+
+
+<script id="wxScript">
+/* 图标：Meteocons（monochrome，MIT，bas.dev/meteocons）内联，颜色随 currentColor */
+var WX_ICONS={
+  "clear-day": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><circle cx=\"64\" cy=\"63.9999\" r=\"18\" stroke=\"currentColor\" stroke-width=\"4\"/><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M64 16C65.1046 16 66 16.8954 66 18V30C66 31.1046 65.1046 32 64 32C62.8954 32 62 31.1046 62 30V18C62 16.8954 62.8954 16 64 16ZM30.0589 30.0589C30.8399 29.2778 32.1062 29.2778 32.8873 30.0589L41.3726 38.5442C42.1536 39.3252 42.1536 40.5915 41.3726 41.3726C40.5915 42.1536 39.3252 42.1536 38.5441 41.3726L30.0589 32.8873C29.2778 32.1062 29.2778 30.8399 30.0589 30.0589ZM97.9411 30.0589C98.7222 30.8399 98.7222 32.1062 97.9411 32.8873L89.4558 41.3726C88.6748 42.1536 87.4085 42.1536 86.6274 41.3726C85.8464 40.5915 85.8464 39.3252 86.6274 38.5442L95.1127 30.0589C95.8937 29.2778 97.1601 29.2778 97.9411 30.0589ZM16 64C16 62.8954 16.8954 62 18 62H30C31.1046 62 32 62.8954 32 64C32 65.1046 31.1046 66 30 66H18C16.8954 66 16 65.1046 16 64ZM96 64C96 62.8954 96.8954 62 98 62H110C111.105 62 112 62.8954 112 64C112 65.1046 111.105 66 110 66H98C96.8954 66 96 65.1046 96 64ZM41.3726 86.6274C42.1536 87.4085 42.1536 88.6748 41.3726 89.4558L32.8873 97.9411C32.1062 98.7222 30.8399 98.7222 30.0589 97.9411C29.2778 97.1601 29.2778 95.8937 30.0589 95.1127L38.5441 86.6274C39.3252 85.8464 40.5915 85.8464 41.3726 86.6274ZM86.6274 86.6274C87.4085 85.8464 88.6748 85.8464 89.4558 86.6274L97.9411 95.1127C98.7222 95.8937 98.7222 97.1601 97.9411 97.9411C97.1601 98.7222 95.8937 98.7222 95.1127 97.9411L86.6274 89.4558C85.8464 88.6748 85.8464 87.4085 86.6274 86.6274ZM64 96C65.1046 96 66 96.8954 66 98V110C66 111.105 65.1046 112 64 112C62.8954 112 62 111.105 62 110V98C62 96.8954 62.8954 96 64 96Z\" fill=\"currentColor\"></path></g></g></svg>",
+  "clear-night": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><path d=\"M58.4004 34.416C54.9191 55.2254 72.5264 74.4529 93.2227 74.1201C88.98 85.6985 77.7637 93.9998 64.5361 94C47.6469 94 34.0001 80.497 34 63.8984C34 49.3677 44.4604 37.2181 58.4004 34.416Z\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></g></g></svg>",
+  "partly-cloudy-day": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><mask style=\"mask-type:alpha\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"128\" height=\"128\"><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M128 0H0V128H128V0ZM37.9519 93H90.9752C100.227 93 107.998 85.353 107.998 76.0281C107.998 68.0217 102.305 61.3501 94.9248 59.5512C95.3619 49.9005 89.6744 40.6093 80.5509 36.7922C71.1071 32.8411 60.0664 35.6119 53.5305 43.2384C48.5702 41.5956 42.9815 42.2957 38.5741 45.2907C34.1459 48.2998 31.4305 53.2809 31.1846 58.5379C24.0633 61.463 19.3278 68.8506 20.0776 76.7839C20.942 85.9295 28.8285 93.0018 37.9519 93Z\" fill=\"currentColor\"/></g></mask><g mask=\"url(#mask0_2038_14012)\"><g><circle cx=\"39\" cy=\"51\" r=\"9\" fill=\"currentColor\"/><g><path d=\"M37.6875 31.3125C37.6875 30.5876 38.2751 30 39 30C39.7249 30 40.3125 30.5876 40.3125 31.3125V37.4375C40.3125 38.1624 39.7249 38.75 39 38.75C38.2751 38.75 37.6875 38.1624 37.6875 37.4375V31.3125Z\" fill=\"currentColor\"/><path d=\"M51.9931 36.1508C52.5056 35.6382 53.3367 35.6382 53.8492 36.1508C54.3618 36.6633 54.3618 37.4943 53.8492 38.0069L49.5182 42.3379C49.0056 42.8505 48.1746 42.8505 47.6621 42.3379C47.1495 41.8254 47.1495 40.9944 47.6621 40.4818L51.9931 36.1508Z\" fill=\"currentColor\"/><path d=\"M58.6875 49.6875C59.4124 49.6875 60 50.2751 60 51C60 51.7249 59.4124 52.3125 58.6875 52.3125H52.5625C51.8376 52.3125 51.25 51.7249 51.25 51C51.25 50.2751 51.8376 49.6875 52.5625 49.6875H58.6875Z\" fill=\"currentColor\"/><path d=\"M53.8492 63.9931C54.3618 64.5057 54.3618 65.3367 53.8492 65.8492C53.3367 66.3618 52.5056 66.3618 51.9931 65.8492L47.6621 61.5182C47.1495 61.0057 47.1495 60.1746 47.6621 59.6621C48.1746 59.1495 49.0057 59.1495 49.5182 59.6621L53.8492 63.9931Z\" fill=\"currentColor\"/><path d=\"M37.6875 64.5625C37.6875 63.8376 38.2751 63.25 39 63.25C39.7249 63.25 40.3125 63.8376 40.3125 64.5625V70.6875C40.3125 71.4124 39.7249 72 39 72C38.2751 72 37.6875 71.4124 37.6875 70.6875V64.5625Z\" fill=\"currentColor\"/><path d=\"M28.4818 59.6621C28.9943 59.1495 29.8254 59.1495 30.3379 59.6621C30.8505 60.1746 30.8505 61.0056 30.3379 61.5182L26.0069 65.8492C25.4943 66.3618 24.6633 66.3618 24.1508 65.8492C23.6382 65.3367 23.6382 64.5056 24.1508 63.9931L28.4818 59.6621Z\" fill=\"currentColor\"/><path d=\"M25.4375 49.6875C26.1624 49.6875 26.75 50.2751 26.75 51C26.75 51.7249 26.1624 52.3125 25.4375 52.3125H19.3125C18.5876 52.3125 18 51.7249 18 51C18 50.2751 18.5876 49.6875 19.3125 49.6875H25.4375Z\" fill=\"currentColor\"/><path d=\"M30.3379 40.4818C30.8505 40.9944 30.8505 41.8254 30.3379 42.3379C29.8254 42.8505 28.9944 42.8505 28.4818 42.3379L24.1508 38.0069C23.6382 37.4944 23.6382 36.6633 24.1508 36.1508C24.6633 35.6382 25.4944 35.6382 26.0069 36.1508L30.3379 40.4818Z\" fill=\"currentColor\"/></g></g></g></g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C51.0739 45.9483 46.3457 45.7826 42.4415 47.6664C41.8837 47.9355 41.3428 48.2465 40.8239 48.5991C36.6826 51.4133 34.4998 56.5151 35.3499 61.454C28.3907 62.7689 23.3936 69.3412 24.0614 76.4076C24.7293 83.474 30.8678 89.0011 37.9519 89C37.9516 89 37.9522 89 37.9519 89H90.9767C91.8608 89 92.7273 88.908 93.5669 88.7333C95.0531 88.4239 96.4547 87.855 97.7196 87.0774C99.3131 86.0979 100.689 84.787 101.744 83.2465C102.32 82.4049 102.801 81.4947 103.168 80.5324C103.705 79.125 104 77.6063 104 76.0281C104 75.9138 103.998 75.7997 103.995 75.6861C103.84 69.9006 99.7434 65.0366 94.3906 63.5447C93.1158 63.1894 91.7697 63.0253 90.3886 63.0856C90.7211 61.752 90.9017 60.4069 90.9409 59.0706C91.1716 51.1861 86.4764 43.6067 79.0085 40.4823C70.2648 36.824 59.8274 40.138 54.8371 48.2115ZM90.9767 84.9973C95.8649 84.9973 100 80.8788 100 76.0281C100 71.6531 96.6498 67.9178 92.4216 67.2003C92.1196 67.1491 91.8131 67.1132 91.503 67.0937C91.1929 67.0741 90.8793 67.0708 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C86.6209 61.6622 86.7117 61.206 86.7808 60.7491C87.8172 53.8959 83.9585 46.8917 77.4656 44.1752C70.5246 41.2712 62.1884 43.9274 58.239 50.3171L57.2003 51.9975C57.2001 51.998 57.1998 51.9984 57.1995 51.9989C56.6234 52.9294 55.4069 53.2241 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C42.7147 52.1526 42.3793 52.4199 42.0664 52.7088C39.8756 54.7312 38.7824 57.8152 39.2918 60.7745L39.6259 62.7154C39.626 62.7158 39.626 62.7162 39.6261 62.7166C39.8107 63.7928 39.0991 64.8185 38.0269 65.0216C38.0266 65.0217 38.0271 65.0216 38.0269 65.0216L36.092 65.3872C31.1413 66.3226 27.5724 71.0449 28.0437 76.0307C28.5152 81.0199 32.9092 84.9983 37.9519 84.9973H90.9767Z\" fill=\"currentColor\"/></g></g></g></g></svg>",
+  "partly-cloudy-night": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><mask style=\"mask-type:alpha\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"128\" height=\"128\"><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M128 0H0V128H128V0ZM37.9519 93H90.9752C100.227 93 107.998 85.353 107.998 76.0281C107.998 68.0217 102.305 61.3501 94.9248 59.5512C95.3619 49.9005 89.6744 40.6093 80.5509 36.7922C71.1071 32.8411 60.0664 35.6119 53.5305 43.2384C48.5702 41.5956 42.9815 42.2957 38.5741 45.2907C34.1459 48.2998 31.4305 53.2809 31.1846 58.5379C24.0633 61.463 19.3278 68.8506 20.0776 76.7839C20.942 85.9295 28.8285 93.0018 37.9519 93Z\" fill=\"currentColor\"/></g></mask><g mask=\"url(#mask0_2038_14014)\"><g><path d=\"M35.766 34C29.1498 34.714 24 40.241 24 46.9586C24 54.1608 29.918 60 37.2177 60C43.371 60 48.5267 55.8459 50 50.2293C41.2173 51.171 33.4773 42.7199 35.766 34Z\" fill=\"currentColor\"/></g></g></g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C51.0739 45.9483 46.3457 45.7826 42.4415 47.6664C41.8837 47.9355 41.3428 48.2465 40.8239 48.5991C36.6826 51.4133 34.4998 56.5151 35.3499 61.454C28.3907 62.7689 23.3936 69.3412 24.0614 76.4076C24.7293 83.474 30.8678 89.0011 37.9519 89C37.9516 89 37.9522 89 37.9519 89H90.9767C91.8608 89 92.7273 88.908 93.5669 88.7333C95.0531 88.4239 96.4547 87.855 97.7196 87.0774C99.3131 86.0979 100.689 84.787 101.744 83.2465C102.32 82.4049 102.801 81.4947 103.168 80.5324C103.705 79.125 104 77.6063 104 76.0281C104 75.9138 103.998 75.7997 103.995 75.6861C103.84 69.9006 99.7434 65.0366 94.3906 63.5447C93.1158 63.1894 91.7697 63.0253 90.3886 63.0856C90.7211 61.752 90.9017 60.4069 90.9409 59.0706C91.1716 51.1861 86.4764 43.6067 79.0085 40.4823C70.2648 36.824 59.8274 40.138 54.8371 48.2115ZM90.9767 84.9973C95.8649 84.9973 100 80.8788 100 76.0281C100 71.6531 96.6498 67.9178 92.4216 67.2003C92.1196 67.1491 91.8131 67.1132 91.503 67.0937C91.1929 67.0741 90.8793 67.0708 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C86.6209 61.6622 86.7117 61.206 86.7808 60.7491C87.8172 53.8959 83.9585 46.8917 77.4656 44.1752C70.5246 41.2712 62.1884 43.9274 58.239 50.3171L57.2003 51.9975C57.2001 51.998 57.1998 51.9984 57.1995 51.9989C56.6234 52.9294 55.4069 53.2241 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C42.7147 52.1526 42.3793 52.4199 42.0664 52.7088C39.8756 54.7312 38.7824 57.8152 39.2918 60.7745L39.6259 62.7154C39.626 62.7158 39.626 62.7162 39.6261 62.7166C39.8107 63.7928 39.0991 64.8185 38.0269 65.0216C38.0266 65.0217 38.0271 65.0216 38.0269 65.0216L36.092 65.3872C31.1413 66.3226 27.5724 71.0449 28.0437 76.0307C28.5152 81.0199 32.9092 84.9983 37.9519 84.9973H90.9767Z\" fill=\"currentColor\"/></g></g></g></g></svg>",
+  "overcast": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><mask style=\"mask-type:alpha\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"128\" height=\"128\"><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M128 0H0V128H128V0ZM37.9519 93H90.9752C100.227 93 107.998 85.353 107.998 76.0281C107.998 68.0217 102.305 61.3501 94.9248 59.5512C95.3619 49.9005 89.6744 40.6093 80.5509 36.7922C71.1071 32.8411 60.0664 35.6119 53.5305 43.2384C48.5702 41.5956 42.9815 42.2957 38.5741 45.2907C34.1459 48.2998 31.4305 53.2809 31.1846 58.5379C24.0633 61.463 19.3278 68.8506 20.0776 76.7839C20.942 85.9295 28.8285 93.0018 37.9519 93Z\" fill=\"currentColor\"></path></g></mask><g mask=\"url(#mask0_2038_14016)\"><g><path d=\"M101.194 55.5696C102.367 51.0603 99.7602 46.4356 95.5043 44.7274C91.1919 42.9965 85.9612 44.4886 83.4186 48.4349C81.2648 47.1923 78.496 47.2622 76.4119 48.6208C74.3808 49.945 73.2434 52.3815 73.675 54.7869C70.2998 55.3987 67.6874 58.4746 68.0307 61.9597C68.3748 65.4526 71.5394 68.0008 74.9767 68C83.8126 68 92.6514 67.9924 101.488 68C104.911 68 108 65.2865 108 61.7777C108 58.1488 104.721 55.4219 101.194 55.5696Z\" fill=\"currentColor\"/></g></g></g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C51.0739 45.9483 46.3457 45.7826 42.4415 47.6664C41.8837 47.9355 41.3428 48.2465 40.8239 48.5991C36.6826 51.4133 34.4998 56.5151 35.3499 61.454C28.3907 62.7689 23.3936 69.3412 24.0614 76.4076C24.7293 83.474 30.8678 89.0011 37.9519 89C37.9516 89 37.9522 89 37.9519 89H90.9767C91.8608 89 92.7273 88.908 93.5669 88.7333C95.0531 88.4239 96.4547 87.855 97.7196 87.0774C99.3131 86.0979 100.689 84.787 101.744 83.2465C102.32 82.4049 102.801 81.4947 103.168 80.5324C103.705 79.125 104 77.6063 104 76.0281C104 75.9138 103.998 75.7997 103.995 75.6861C103.84 69.9006 99.7434 65.0366 94.3906 63.5447C93.1158 63.1894 91.7697 63.0253 90.3886 63.0856C90.7211 61.752 90.9017 60.4069 90.9409 59.0706C91.1716 51.1861 86.4764 43.6067 79.0085 40.4823C70.2648 36.824 59.8274 40.138 54.8371 48.2115ZM90.9767 84.9973C95.8649 84.9973 100 80.8788 100 76.0281C100 71.6531 96.6498 67.9178 92.4216 67.2003C92.1196 67.1491 91.8131 67.1132 91.503 67.0937C91.1929 67.0741 90.8793 67.0708 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C86.6209 61.6622 86.7117 61.206 86.7808 60.7491C87.8172 53.8959 83.9585 46.8917 77.4656 44.1752C70.5246 41.2712 62.1884 43.9274 58.239 50.3171L57.2003 51.9975C57.2001 51.998 57.1998 51.9984 57.1995 51.9989C56.6234 52.9294 55.4069 53.2241 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C42.7147 52.1526 42.3793 52.4199 42.0664 52.7088C39.8756 54.7312 38.7824 57.8152 39.2918 60.7745L39.6259 62.7154C39.626 62.7158 39.626 62.7162 39.6261 62.7166C39.8107 63.7928 39.0991 64.8185 38.0269 65.0216C38.0266 65.0217 38.0271 65.0216 38.0269 65.0216L36.092 65.3872C31.1413 66.3226 27.5724 71.0449 28.0437 76.0307C28.5152 81.0199 32.9092 84.9983 37.9519 84.9973H90.9767Z\" fill=\"currentColor\"/></g></g></g></g></svg>",
+  "fog": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C59.8274 40.138 70.2648 36.824 79.0085 40.4823C87.7416 44.136 92.6836 53.8827 90.3886 63.0856C97.6828 62.7671 104 68.7067 104 76.0281C104 83.1158 98.0476 89 90.9767 89C89.8721 89 88.9767 88.104 88.9767 86.9986C88.9767 85.8933 89.8721 84.9973 90.9767 84.9973C95.8637 84.9973 100 80.8799 100 76.0281C100 71.0262 95.6222 66.8637 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C88.3201 54.8484 84.391 47.0727 77.4656 44.1752C70.5248 41.2713 62.1886 43.9272 58.239 50.3171L57.2003 51.9975C56.6245 52.9291 55.4074 53.2244 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C40.2208 53.8474 38.7096 57.3922 39.2918 60.7745L39.6259 62.7154C39.8113 63.7924 39.0991 64.819 38.026 65.0218L36.092 65.3872C31.1421 66.3225 27.5723 71.0441 28.0437 76.0307C28.5153 81.0207 32.91 84.9983 37.9519 84.9973C39.0565 84.997 39.9521 85.8929 39.9524 86.9982C39.9526 88.1035 39.0573 88.9998 37.9528 89C30.8695 89.0015 24.7294 83.4755 24.0614 76.4076C23.3936 69.3412 28.3907 62.7689 35.3499 61.454C34.4997 56.5148 36.6828 51.4131 40.8239 48.5991C44.9752 45.7781 50.5363 45.625 54.8371 48.2115Z\" fill=\"currentColor\"/></g></g></g><g><path d=\"M40 95H88\" stroke=\"currentColor\" stroke-width=\"3\" stroke-miterlimit=\"10\" stroke-linecap=\"round\"></path><path d=\"M40 103H88\" stroke=\"currentColor\" stroke-width=\"3\" stroke-miterlimit=\"10\" stroke-linecap=\"round\"></path></g></g></svg>",
+  "drizzle": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C59.8274 40.138 70.2648 36.824 79.0085 40.4823C87.7416 44.136 92.6836 53.8827 90.3886 63.0856C97.6828 62.7671 104 68.7067 104 76.0281C104 83.1158 98.0476 89 90.9767 89C89.8721 89 88.9767 88.104 88.9767 86.9986C88.9767 85.8933 89.8721 84.9973 90.9767 84.9973C95.8637 84.9973 100 80.8799 100 76.0281C100 71.0262 95.6222 66.8637 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C88.3201 54.8484 84.391 47.0727 77.4656 44.1752C70.5248 41.2713 62.1886 43.9272 58.239 50.3171L57.2003 51.9975C56.6245 52.9291 55.4074 53.2244 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C40.2208 53.8474 38.7096 57.3922 39.2918 60.7745L39.6259 62.7154C39.8113 63.7924 39.0991 64.819 38.026 65.0218L36.092 65.3872C31.1421 66.3225 27.5723 71.0441 28.0437 76.0307C28.5153 81.0207 32.91 84.9983 37.9519 84.9973C39.0565 84.997 39.9521 85.8929 39.9524 86.9982C39.9526 88.1035 39.0573 88.9998 37.9528 89C30.8695 89.0015 24.7294 83.4755 24.0614 76.4076C23.3936 69.3412 28.3907 62.7689 35.3499 61.454C34.4997 56.5148 36.6828 51.4131 40.8239 48.5991C44.9752 45.7781 50.5363 45.625 54.8371 48.2115Z\" fill=\"currentColor\"/></g></g></g><g><g><path d=\"M52 87V90\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\"></path><path d=\"M64 87V90\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\" opacity=\"0\"></path><path d=\"M76 87V90\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\" opacity=\"0\"></path></g></g></g></svg>",
+  "rain": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C59.8274 40.138 70.2648 36.824 79.0085 40.4823C87.7416 44.136 92.6836 53.8827 90.3886 63.0856C97.6828 62.7671 104 68.7067 104 76.0281C104 83.1158 98.0476 89 90.9767 89C89.8721 89 88.9767 88.104 88.9767 86.9986C88.9767 85.8933 89.8721 84.9973 90.9767 84.9973C95.8637 84.9973 100 80.8799 100 76.0281C100 71.0262 95.6222 66.8637 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C88.3201 54.8484 84.391 47.0727 77.4656 44.1752C70.5248 41.2713 62.1886 43.9272 58.239 50.3171L57.2003 51.9975C56.6245 52.9291 55.4074 53.2244 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C40.2208 53.8474 38.7096 57.3922 39.2918 60.7745L39.6259 62.7154C39.8113 63.7924 39.0991 64.819 38.026 65.0218L36.092 65.3872C31.1421 66.3225 27.5723 71.0441 28.0437 76.0307C28.5153 81.0207 32.91 84.9983 37.9519 84.9973C39.0565 84.997 39.9521 85.8929 39.9524 86.9982C39.9526 88.1035 39.0573 88.9998 37.9528 89C30.8695 89.0015 24.7294 83.4755 24.0614 76.4076C23.3936 69.3412 28.3907 62.7689 35.3499 61.454C34.4997 56.5148 36.6828 51.4131 40.8239 48.5991C44.9752 45.7781 50.5363 45.625 54.8371 48.2115Z\" fill=\"currentColor\"/></g></g></g><g><g><path d=\"M52 83V95\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\"></path><path d=\"M64 83V95\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\" opacity=\"0\"></path><path d=\"M76 83V95\" stroke=\"currentColor\" stroke-width=\"4\" stroke-linecap=\"round\" opacity=\"0\"></path></g></g></g></svg>",
+  "snow": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.8371 48.2115C59.8274 40.138 70.2648 36.824 79.0085 40.4823C87.7416 44.136 92.6836 53.8827 90.3886 63.0856C97.6828 62.7671 104 68.7067 104 76.0281C104 83.1158 98.0476 89 90.9767 89C89.8721 89 88.9767 88.104 88.9767 86.9986C88.9767 85.8933 89.8721 84.9973 90.9767 84.9973C95.8637 84.9973 100 80.8799 100 76.0281C100 71.0262 95.6222 66.8637 90.5629 67.0846L87.8866 67.2014C87.2562 67.229 86.6497 66.9571 86.2505 66.4681C85.8513 65.979 85.7062 65.3301 85.859 64.7174L86.5076 62.1165C88.3201 54.8484 84.391 47.0727 77.4656 44.1752C70.5248 41.2713 62.1886 43.9272 58.239 50.3171L57.2003 51.9975C56.6245 52.9291 55.4074 53.2244 54.4692 52.6602L52.7767 51.6424C49.8116 49.8592 45.9319 49.9664 43.071 51.9105C40.2208 53.8474 38.7096 57.3922 39.2918 60.7745L39.6259 62.7154C39.8113 63.7924 39.0991 64.819 38.026 65.0218L36.092 65.3872C31.1421 66.3225 27.5723 71.0441 28.0437 76.0307C28.5153 81.0207 32.91 84.9983 37.9519 84.9973C39.0565 84.997 39.9521 85.8929 39.9524 86.9982C39.9526 88.1035 39.0573 88.9998 37.9528 89C30.8695 89.0015 24.7294 83.4755 24.0614 76.4076C23.3936 69.3412 28.3907 62.7689 35.3499 61.454C34.4997 56.5148 36.6828 51.4131 40.8239 48.5991C44.9752 45.7781 50.5363 45.625 54.8371 48.2115Z\" fill=\"currentColor\"/></g></g></g><g><g><path d=\"M52.5781 90.366L51.3735 89.6775C51.4794 89.2326 51.4786 88.7687 51.3708 88.3241L52.5781 87.6345C52.6738 87.5805 52.7577 87.5079 52.8252 87.421C52.8926 87.3342 52.9423 87.2347 52.9711 87.1284C52.9998 87.0221 53.0071 86.9112 52.9926 86.802C52.9782 86.6928 52.9422 86.5876 52.8868 86.4926C52.7732 86.2998 52.5886 86.1597 52.3728 86.1025C52.157 86.0452 51.9276 86.0754 51.7339 86.1866L50.5278 86.8763C50.1931 86.5586 49.7868 86.3264 49.3437 86.1995V84.8202C49.3368 84.6003 49.245 84.3918 49.0875 84.2387C48.93 84.0856 48.7192 84 48.4998 84C48.2805 84 48.0699 84.0856 47.9124 84.2387C47.7548 84.3918 47.6628 84.6003 47.656 84.8202V86.1995C47.214 86.3289 46.8081 86.5598 46.4706 86.874L45.2662 86.1853C45.0724 86.0742 44.8428 86.044 44.627 86.1013C44.4113 86.1585 44.2267 86.2986 44.113 86.4913C44.0576 86.5864 44.0217 86.6916 44.0072 86.8007C43.9928 86.9099 44 87.0209 44.0288 87.1271C44.0575 87.2334 44.1072 87.3329 44.1747 87.4198C44.2421 87.5067 44.326 87.5792 44.4217 87.6332L45.6264 88.3216C45.5204 88.7666 45.5213 89.2305 45.629 89.675L44.4217 90.3647C44.326 90.4187 44.2421 90.4912 44.1747 90.5781C44.1072 90.665 44.0575 90.7645 44.0288 90.8708C44 90.9771 43.9928 91.088 44.0072 91.1972C44.0217 91.3063 44.0576 91.4115 44.113 91.5066C44.2267 91.6992 44.4113 91.8392 44.627 91.8965C44.8428 91.9537 45.0724 91.9236 45.2662 91.8126L46.4721 91.1229C46.8063 91.4409 47.2128 91.6726 47.6562 91.7979V93.1798C47.6631 93.3997 47.755 93.6082 47.9126 93.7613C48.0701 93.9144 48.2807 94 48.5 94C48.7194 94 48.9302 93.9144 49.0877 93.7613C49.2452 93.6082 49.337 93.3997 49.3439 93.1798V91.7975C49.7853 91.6683 50.1907 91.4378 50.5278 91.1242L51.7341 91.8138C51.9278 91.9248 52.1573 91.955 52.373 91.8977C52.5888 91.8405 52.7733 91.7005 52.887 91.5079C52.9424 91.4128 52.9784 91.3076 52.9928 91.1984C53.0073 91.0892 52.9998 90.9783 52.9711 90.872C52.9423 90.7657 52.8929 90.6662 52.8254 90.5793C52.7579 90.4925 52.6738 90.4199 52.5781 90.366ZM47.8664 90.0861C47.7229 90.005 47.5968 89.8961 47.4956 89.7657C47.3944 89.6353 47.3202 89.486 47.2771 89.3266C47.2339 89.1671 47.2228 89.0007 47.2443 88.8369C47.2658 88.6731 47.3197 88.5152 47.4026 88.3724C47.5735 88.084 47.8503 87.8743 48.1736 87.7883C48.497 87.7023 48.8411 87.747 49.1321 87.9126C49.2756 87.9938 49.4016 88.1027 49.5028 88.2331C49.604 88.3635 49.6782 88.5127 49.7214 88.6722C49.7645 88.8316 49.7757 88.9981 49.7541 89.1619C49.7326 89.3257 49.6787 89.4836 49.5958 89.6263C49.425 89.9149 49.1482 90.1247 48.8248 90.2108C48.5014 90.2969 48.1574 90.2523 47.8664 90.0867V90.0861Z\" fill=\"currentColor\" opacity=\"0\"></path><path d=\"M67.5781 90.366L66.3735 89.6775C66.4794 89.2326 66.4786 88.7687 66.3708 88.3241L67.5781 87.6345C67.6738 87.5805 67.7577 87.5079 67.8252 87.421C67.8926 87.3342 67.9423 87.2347 67.9711 87.1284C67.9998 87.0221 68.0071 86.9112 67.9926 86.802C67.9782 86.6928 67.9422 86.5876 67.8868 86.4926C67.7732 86.2998 67.5886 86.1597 67.3728 86.1025C67.157 86.0452 66.9276 86.0754 66.7339 86.1866L65.5278 86.8763C65.1931 86.5586 64.7868 86.3264 64.3437 86.1995V84.8202C64.3368 84.6003 64.245 84.3918 64.0875 84.2387C63.93 84.0856 63.7192 84 63.4998 84C63.2805 84 63.0699 84.0856 62.9124 84.2387C62.7548 84.3918 62.6628 84.6003 62.656 84.8202V86.1995C62.214 86.3289 61.8081 86.5598 61.4706 86.874L60.2662 86.1853C60.0724 86.0742 59.8428 86.044 59.627 86.1013C59.4113 86.1585 59.2267 86.2986 59.113 86.4913C59.0576 86.5864 59.0217 86.6916 59.0072 86.8007C58.9928 86.9099 59 87.0209 59.0288 87.1271C59.0575 87.2334 59.1072 87.3329 59.1747 87.4198C59.2421 87.5067 59.326 87.5792 59.4217 87.6332L60.6264 88.3216C60.5204 88.7666 60.5213 89.2305 60.629 89.675L59.4217 90.3647C59.326 90.4187 59.2421 90.4912 59.1747 90.5781C59.1072 90.665 59.0575 90.7645 59.0288 90.8708C59 90.9771 58.9928 91.088 59.0072 91.1972C59.0217 91.3063 59.0576 91.4115 59.113 91.5066C59.2267 91.6992 59.4113 91.8392 59.627 91.8965C59.8428 91.9537 60.0724 91.9236 60.2662 91.8126L61.4721 91.1229C61.8063 91.4409 62.2128 91.6726 62.6562 91.7979V93.1798C62.6631 93.3997 62.755 93.6082 62.9126 93.7613C63.0701 93.9144 63.2807 94 63.5 94C63.7194 94 63.9302 93.9144 64.0877 93.7613C64.2452 93.6082 64.337 93.3997 64.3439 93.1798V91.7975C64.7853 91.6683 65.1907 91.4378 65.5278 91.1242L66.7341 91.8138C66.9278 91.9248 67.1573 91.955 67.373 91.8977C67.5888 91.8405 67.7733 91.7005 67.887 91.5079C67.9424 91.4128 67.9784 91.3076 67.9928 91.1984C68.0073 91.0892 67.9998 90.9783 67.9711 90.872C67.9423 90.7657 67.8929 90.6662 67.8254 90.5793C67.7579 90.4925 67.6738 90.4199 67.5781 90.366ZM62.8664 90.0861C62.7229 90.005 62.5968 89.8961 62.4956 89.7657C62.3944 89.6353 62.3202 89.486 62.2771 89.3266C62.2339 89.1671 62.2228 89.0007 62.2443 88.8369C62.2658 88.6731 62.3197 88.5152 62.4026 88.3724C62.5735 88.084 62.8503 87.8743 63.1736 87.7883C63.497 87.7023 63.8411 87.747 64.1321 87.9126C64.2756 87.9938 64.4016 88.1027 64.5028 88.2331C64.604 88.3635 64.6782 88.5127 64.7214 88.6722C64.7645 88.8316 64.7757 88.9981 64.7541 89.1619C64.7326 89.3257 64.6787 89.4836 64.5958 89.6263C64.425 89.9149 64.1482 90.1247 63.8248 90.2108C63.5014 90.2969 63.1574 90.2523 62.8664 90.0867V90.0861Z\" fill=\"currentColor\" opacity=\"0\"></path><path d=\"M82.5781 90.366L81.3735 89.6775C81.4794 89.2326 81.4786 88.7687 81.3708 88.3241L82.5781 87.6345C82.6738 87.5805 82.7577 87.5079 82.8252 87.421C82.8926 87.3342 82.9423 87.2347 82.9711 87.1284C82.9998 87.0221 83.0071 86.9112 82.9926 86.802C82.9782 86.6928 82.9422 86.5876 82.8868 86.4926C82.7732 86.2998 82.5886 86.1597 82.3728 86.1025C82.157 86.0452 81.9276 86.0754 81.7339 86.1866L80.5278 86.8763C80.1931 86.5586 79.7868 86.3264 79.3437 86.1995V84.8202C79.3368 84.6003 79.245 84.3918 79.0875 84.2387C78.93 84.0856 78.7192 84 78.4998 84C78.2805 84 78.0699 84.0856 77.9124 84.2387C77.7548 84.3918 77.6628 84.6003 77.656 84.8202V86.1995C77.214 86.3289 76.8081 86.5598 76.4706 86.874L75.2662 86.1853C75.0724 86.0742 74.8428 86.044 74.627 86.1013C74.4113 86.1585 74.2267 86.2986 74.113 86.4913C74.0576 86.5864 74.0217 86.6916 74.0072 86.8007C73.9928 86.9099 74 87.0209 74.0288 87.1271C74.0575 87.2334 74.1072 87.3329 74.1747 87.4198C74.2421 87.5067 74.326 87.5792 74.4217 87.6332L75.6264 88.3216C75.5204 88.7666 75.5213 89.2305 75.629 89.675L74.4217 90.3647C74.326 90.4187 74.2421 90.4912 74.1747 90.5781C74.1072 90.665 74.0575 90.7645 74.0288 90.8708C74 90.9771 73.9928 91.088 74.0072 91.1972C74.0217 91.3063 74.0576 91.4115 74.113 91.5066C74.2267 91.6992 74.4113 91.8392 74.627 91.8965C74.8428 91.9537 75.0724 91.9236 75.2662 91.8126L76.4721 91.1229C76.8063 91.4409 77.2128 91.6726 77.6562 91.7979V93.1798C77.6631 93.3997 77.755 93.6082 77.9126 93.7613C78.0701 93.9144 78.2807 94 78.5 94C78.7194 94 78.9302 93.9144 79.0877 93.7613C79.2452 93.6082 79.337 93.3997 79.3439 93.1798V91.7975C79.7853 91.6683 80.1907 91.4378 80.5278 91.1242L81.7341 91.8138C81.9278 91.9248 82.1573 91.955 82.373 91.8977C82.5888 91.8405 82.7733 91.7005 82.887 91.5079C82.9424 91.4128 82.9784 91.3076 82.9928 91.1984C83.0073 91.0892 82.9998 90.9783 82.9711 90.872C82.9423 90.7657 82.8929 90.6662 82.8254 90.5793C82.7579 90.4925 82.6738 90.4199 82.5781 90.366ZM77.8664 90.0861C77.7229 90.005 77.5968 89.8961 77.4956 89.7657C77.3944 89.6353 77.3202 89.486 77.2771 89.3266C77.2339 89.1671 77.2228 89.0007 77.2443 88.8369C77.2658 88.6731 77.3197 88.5152 77.4026 88.3724C77.5735 88.084 77.8503 87.8743 78.1736 87.7883C78.497 87.7023 78.8411 87.747 79.1321 87.9126C79.2756 87.9938 79.4016 88.1027 79.5028 88.2331C79.604 88.3635 79.6782 88.5127 79.7214 88.6722C79.7645 88.8316 79.7757 88.9981 79.7541 89.1619C79.7326 89.3257 79.6787 89.4836 79.5958 89.6263C79.425 89.9149 79.1482 90.1247 78.8248 90.2108C78.5014 90.2969 78.1574 90.2523 77.8664 90.0867V90.0861Z\" fill=\"currentColor\" opacity=\"0\"></path></g></g></g></svg>",
+  "thunderstorms": "<svg viewBox=\"0 0 128 128\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g><g><g><g><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M54.837 48.2115C59.8272 40.138 70.2646 36.824 79.0084 40.4823C87.7415 44.136 92.6835 53.8827 90.3884 63.0856C97.6827 62.7671 104 68.7067 104 76.0281C104 83.1158 98.0475 89 90.9766 89C89.872 89 88.9766 88.104 88.9766 86.9986C88.9766 85.8933 89.872 84.9973 90.9766 84.9973C95.8636 84.9973 99.9999 80.8799 99.9999 76.0281C99.9999 71.0262 95.6221 66.8637 90.5628 67.0846L87.8865 67.2014C87.2561 67.229 86.6496 66.9571 86.2504 66.4681C85.8512 65.979 85.706 65.3301 85.8588 64.7174L86.5075 62.1165C88.32 54.8484 84.3908 47.0727 77.4654 44.1752C70.5247 41.2713 62.1884 43.9272 58.2389 50.3171L57.2002 51.9975C56.6244 52.9291 55.4073 53.2244 54.4691 52.6602L52.7766 51.6424C49.8115 49.8592 45.9317 49.9664 43.0709 51.9105C40.2206 53.8474 38.7095 57.3922 39.2917 60.7745L39.6258 62.7154C39.8112 63.7924 39.099 64.819 38.0259 65.0218L36.0919 65.3872C31.142 66.3225 27.5722 71.0441 28.0435 76.0307C28.5152 81.0207 32.9099 84.9983 37.9518 84.9973C39.0564 84.997 39.952 85.8929 39.9522 86.9982C39.9525 88.1035 39.0572 88.9998 37.9527 89C30.8694 89.0015 24.7293 83.4755 24.0613 76.4076C23.3934 69.3412 28.3905 62.7689 35.3498 61.454C34.4996 56.5148 36.6827 51.4131 40.8237 48.5991C44.975 45.7781 50.5361 45.625 54.837 48.2115Z\" fill=\"currentColor\"/></g></g></g><g><path d=\"M60.0003 68L52 90.9092H60.0003L55.9995 110L76 83.2728H63.9996L71.9999 68H60.0003Z\" fill=\"currentColor\"></path></g></g></svg>"
+};
+/* 顶栏天气逻辑：Open-Meteo（免 key）取数。地区按「本机服务端直连查到的真实网络位置」判定
+   （/api/geo，不走代理，开代理也不会跑到东京）；服务端给不出中文市名时退回浏览器直问 + Nominatim 反查。
+   定位或取数失败就整条隐藏，不占位、不动页面其它功能。图标：Meteocons（MIT）。 */
+(function(){
+  var CARD=document.getElementById('wxCard')||document.getElementById('wx'); if(!CARD) return;
+  var K_PIN='bw.wx.pin.v3', K_LOC='bw.wx.loc.v3', K_DATA='bw.wx.data.v3';
+  var TTL_LOC=6*3600*1000, TTL_DATA=30*60*1000;
+  var COND={0:'晴',1:'晴间多云',2:'多云',3:'阴',45:'雾',48:'雾凇',51:'毛毛雨',53:'毛毛雨',55:'毛毛雨',
+            56:'冻雨',57:'冻雨',61:'小雨',63:'中雨',65:'大雨',66:'冻雨',67:'冻雨',71:'小雪',73:'中雪',
+            75:'大雪',77:'米雪',80:'阵雨',81:'阵雨',82:'强阵雨',85:'阵雪',86:'阵雪',95:'雷阵雨',
+            96:'雷阵雨',99:'雷暴冰雹'};
+  var WK=['周日','周一','周二','周三','周四','周五','周六'];
+  function condName(c){ return COND[c]||'—'; }
+  function iconKey(c,day){
+    if(c===0) return day?'clear-day':'clear-night';
+    if(c===1||c===2) return day?'partly-cloudy-day':'partly-cloudy-night';
+    if(c===3) return 'overcast';
+    if(c===45||c===48) return 'fog';
+    if(c>=51&&c<=57) return 'drizzle';
+    if((c>=61&&c<=67)||(c>=80&&c<=82)) return 'rain';
+    if((c>=71&&c<=77)||c===85||c===86) return 'snow';
+    if(c>=95) return 'thunderstorms';
+    return day?'partly-cloudy-day':'partly-cloudy-night';
+  }
+  function ico(k){ return (window.WX_ICONS&&WX_ICONS[k])||''; }
+  function aqiWord(v){ return v<=50?'优':(v<=100?'良':(v<=150?'轻度污染':(v<=200?'中度污染':'重度污染'))); }
+  function aqiCls(v){ return v<=100?'':(v<=200?'warn':'bad'); }
+  function ls(k,v){ try{ if(v===undefined) return JSON.parse(localStorage.getItem(k)||'null'); localStorage.setItem(k,JSON.stringify(v)); }catch(e){} }
+  function two(n){ return (n<10?'0':'')+n; }
+  function hhmm(ts){ var d=new Date(ts); return two(d.getHours())+':'+two(d.getMinutes()); }
+  function get(url,ms){
+    return new Promise(function(res,rej){
+      var ctl=('AbortController' in window)?new AbortController():null;
+      var t=setTimeout(function(){ if(ctl){try{ctl.abort();}catch(e){}} rej(new Error('timeout')); },ms||9000);
+      fetch(url,{signal:ctl?ctl.signal:undefined,cache:'no-store'}).then(function(r){
+        clearTimeout(t); if(!r.ok) throw new Error('http '+r.status); return r.json();
+      }).then(res).catch(function(e){ clearTimeout(t); rej(e); });
+    });
+  }
+  function zhName(lat,lon,fallback){
+    return get('https://nominatim.openstreetmap.org/reverse?format=json&accept-language=zh&zoom=8&lat='+lat+'&lon='+lon,8000)
+      .then(function(r){
+        var a=(r&&r.address)||{};
+        var n=a.city||a.town||a.county||a.state_district||a.province||a.state||fallback||'';
+        n=String(n).split('/')[0].replace(/(都|府)$/,'');
+        return n;
+      }).catch(function(){ return fallback||''; });
+  }
+  function byIP(){
+    return get('https://ipwho.is/',8000).then(function(j){
+      if(!j||j.success===false||j.latitude==null) throw new Error('ipwho');
+      return {lat:j.latitude,lon:j.longitude,city:j.city||'',cc:j.country_code||''};
+    }).catch(function(){
+      return get('https://ipapi.co/json/',8000).then(function(j){
+        if(!j||j.latitude==null) throw new Error('ipapi');
+        return {lat:j.latitude,lon:j.longitude,city:j.city||'',cc:j.country_code||''};
+      });
+    });
+  }
+  function byServer(ms){
+    return new Promise(function(res,rej){
+      if(location.protocol==='file:') return rej(new Error('file'));
+      var ctl=('AbortController' in window)?new AbortController():null;
+      var t=setTimeout(function(){ if(ctl){try{ctl.abort();}catch(e){}} rej(new Error('timeout')); },ms||7000);
+      fetch('/api/geo',{signal:ctl?ctl.signal:undefined,cache:'no-store'}).then(function(r){
+        clearTimeout(t); if(!r.ok) throw new Error('http '+r.status); return r.json();
+      }).then(function(j){
+        clearTimeout(t);
+        if(!j||j.lat==null) return rej(new Error('nogeo'));
+        res(j);
+      }).catch(function(e){ clearTimeout(t); rej(e); });
+    });
+  }
+  function locate(){
+    var pin=ls(K_PIN);
+    if(pin&&pin.lat!=null) return Promise.resolve({city:pin.city,lat:pin.lat,lon:pin.lon,src:'pin',basis:'已固定'});
+    var c=ls(K_LOC);
+    if(c&&c.lat!=null&&(Date.now()-(c.t||0))<TTL_LOC)
+      return Promise.resolve({city:c.city,lat:c.lat,lon:c.lon,src:c.src||'net',basis:c.basis});
+    /* 先问本机服务端（直连，绕开代理，拿到的是真实网络位置）；拿不到才退回浏览器直问（会跟着代理走） */
+    return byServer().then(function(j){
+      var cc=(j.cc||'').toUpperCase(), basis='网络位置'+(cc?(' · '+cc):'');
+      var mk=function(city,lat,lon){ return {city:city||j.city||'',lat:lat,lon:lon,src:'net',basis:basis}; };
+      var done=function(loc){ ls(K_LOC,{t:Date.now(),src:'net',city:loc.city,lat:loc.lat,lon:loc.lon,basis:basis}); return loc; };
+      if(j.precise&&j.lat!=null) return done(mk(j.city,j.lat,j.lon)); /* 服务端已按中文市名校正过坐标，直接采信 */
+      if(j.city){
+        /* 服务端给的中文市名比 IP 粗略坐标准（IP 常落到省会），按市名再反查一次坐标 */
+        var u='https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=zh&q='+encodeURIComponent(j.city);
+        return get(u,9000).then(function(r){
+          if(r&&r[0]) return done(mk(r[0].name||j.city,parseFloat(r[0].lat),parseFloat(r[0].lon)));
+          return zhName(j.lat,j.lon,j.city).then(function(city){ return done(mk(city,j.lat,j.lon)); });
+        }).catch(function(){ return done(mk(j.city,j.lat,j.lon)); });
+      }
+      return zhName(j.lat,j.lon,'').then(function(city){ return done(mk(city,j.lat,j.lon)); });
+    }).catch(function(){
+      return byIP().then(function(p){
+        var basis='IP 定位（可能经代理）'+(p.cc?(' · '+p.cc):'');
+        return zhName(p.lat,p.lon,p.city).then(function(city){
+          return {city:city||p.city,lat:p.lat,lon:p.lon,src:'ip',basis:basis};
+        });
+      }).catch(function(){
+        if(c&&c.lat!=null) return {city:c.city,lat:c.lat,lon:c.lon,src:c.src||'net',basis:(c.basis||'网络位置')+'（旧）'};
+        return null;
+      });
+    });
+  }
+  function weather(lat,lon){
+    var q='latitude='+lat+'&longitude='+lon+'&timezone=Asia%2FShanghai';
+    var W='https://api.open-meteo.com/v1/forecast?'+q+
+      '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day'+
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3';
+    var A='https://air-quality-api.open-meteo.com/v1/air-quality?'+q+'&current=us_aqi,pm2_5';
+    return get(W,9000).then(function(w){
+      var c=w.current||{},dy=w.daily||{},tt=dy.time||[],o={t:Date.now(),cur:{},daily:[]};
+      o.cur={t:c.temperature_2m,feel:c.apparent_temperature,rh:c.relative_humidity_2m,
+             code:c.weather_code,wind:c.wind_speed_10m,day:c.is_day!==0};
+      for(var i=0;i<tt.length;i++) o.daily.push({d:tt[i],min:dy.temperature_2m_min[i],max:dy.temperature_2m_max[i],code:dy.weather_code[i]});
+      return get(A,9000).then(function(a){ var x=(a&&a.current)||{}; o.aqi=x.us_aqi; o.pm25=x.pm_2_5!=null?x.pm_2_5:x.pm25; return o; })
+                     .catch(function(){ return o; });
+    });
+  }
+  function $(id){ return document.getElementById(id); }
+  function setTxt(id,v){ var e=$(id); if(e) e.textContent=v; }
+  function render(loc,o){
+    if(!loc||!o||!o.cur||o.cur.t==null) return;
+    var c=o.cur;
+    var ic=$('wxIco'); if(ic) ic.innerHTML=ico(iconKey(c.code,c.day));
+    setTxt('wxTemp',Math.round(c.t));
+    setTxt('wxDesc',condName(c.code));
+    setTxt('wxCity',loc.city||'—');
+    setTxt('wxSrc',loc.basis||'IP 定位');
+    setTxt('wxFeel',Math.round(c.feel)+'°');
+    setTxt('wxRh',Math.round(c.rh)+'%');
+    setTxt('wxWind',Math.round(c.wind)+' km/h');
+
+    var air=$('wxAir');
+    if(air){
+      if(typeof o.aqi==='number'&&isFinite(o.aqi)){
+        var dot=$('wxDot'); if(dot) dot.className='wx-dot '+aqiCls(o.aqi);
+        setTxt('wxAirTxt','空气 '+Math.round(o.aqi)+' · '+aqiWord(o.aqi)+(o.pm25!=null?(' · PM2.5 '+o.pm25):''));
+        air.hidden=false;
+      } else { air.hidden=true; }
+    }
+
+    var ul=$('wxDays');
+    if(ul){
+      var days=o.daily||[], lo=Math.min.apply(null,days.map(function(d){return d.min;})),
+          hi=Math.max.apply(null,days.map(function(d){return d.max;})), span=(hi-lo)||1;
+      ul.innerHTML='';
+      days.forEach(function(d,i){
+        var dt=new Date(d.d+'T00:00:00'), label=i===0?'今天':(i===1?'明天':WK[dt.getDay()]);
+        var l=Math.round((d.min-lo)/span*100), w=Math.max(8,Math.round((d.max-d.min)/span*100));
+        var li=document.createElement('li');
+        li.className='wx-day'+(i===0?' today':'');
+        li.innerHTML='<span class="d">'+label+'</span>'+
+          '<span class="ico" aria-hidden="true">'+ico(iconKey(d.code,true))+'</span>'+
+          '<span class="lo">'+Math.round(d.min)+'°</span>'+
+          '<span class="bar"><i style="left:'+l+'%;width:'+w+'%"></i></span>'+
+          '<span class="hi">'+Math.round(d.max)+'°</span>';
+        ul.appendChild(li);
+      });
+    }
+    setTxt('wxWhen','更新 '+hhmm(o.t));
+    var basisTip=loc.src==='pin'?'依据：手动固定的城市'
+      :(loc.src==='net'?'依据：本机服务端直连查到的真实网络位置，按城市校正过（开代理也不会跟着跑）'
+      :'依据：按出口 IP 判定，开代理时会跟着代理地区走');
+    var tip=[(loc.city||'')+'（'+loc.basis+'）', basisTip,
+             '现在 '+Math.round(c.t)+'°，体感 '+Math.round(c.feel)+'°，'+condName(c.code)+
+             '，湿度 '+Math.round(c.rh)+'%，风 '+Math.round(c.wind)+' km/h'];
+    (o.daily||[]).forEach(function(d){
+      tip.push(d.d+'　'+Math.round(d.min)+'~'+Math.round(d.max)+'°　'+condName(d.code));
+    });
+    if(typeof o.aqi==='number'&&isFinite(o.aqi))
+      tip.push('空气 '+Math.round(o.aqi)+'（'+aqiWord(o.aqi)+'）'+(o.pm25!=null?('　PM2.5 '+o.pm25):''));
+    tip.push('数据：Open-Meteo　更新 '+hhmm(o.t));
+    CARD.title=tip.join('\n');
+    CARD.hidden=false;
+  }
+  function load(){
+    locate().then(function(loc){
+      if(!loc){ CARD.hidden=true; return; }
+      var cache=ls(K_DATA), key=Number(loc.lat).toFixed(2)+','+Number(loc.lon).toFixed(2);
+      if(cache&&cache.key===key&&cache.o&&(Date.now()-(cache.o.t||0))<TTL_DATA) render(loc,cache.o);
+      weather(loc.lat,loc.lon).then(function(o){
+        ls(K_DATA,{key:key,o:o}); render(loc,o);
+      }).catch(function(){ if(cache&&cache.key===key&&cache.o) render(loc,cache.o); });
+    }).catch(function(){ CARD.hidden=true; });
+  }
+  var btn=$('wxPinBtn'), box=$('wxPres'),
+      inp=$('wxCityInput'), ok=$('wxCityOk');
+  if(btn&&box&&inp&&ok){
+    if(ls(K_PIN)) btn.textContent='恢复自动';
+    btn.addEventListener('click',function(){
+      box.hidden=!box.hidden;
+      if(!box.hidden){ inp.value=''; inp.placeholder='城市名，如 曲靖 / 大阪'; inp.focus(); }
+    });
+    var apply=function(){
+      var name=(inp.value||'').trim();
+      if(!name){ ls(K_PIN,null); ls(K_LOC,null); box.hidden=true; btn.textContent='换城市'; load(); return; }
+      var u='https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=zh&q='+encodeURIComponent(name);
+      get(u,10000).then(function(j){
+        var r=(j&&j[0])||null;
+        if(!r) throw new Error('not found');
+        var city=r.name||String(r.display_name||'').split(',')[0];
+        ls(K_PIN,{city:city,lat:parseFloat(r.lat),lon:parseFloat(r.lon)});
+        ls(K_LOC,null); ls(K_DATA,null); box.hidden=true; btn.textContent='恢复自动'; load();
+      }).catch(function(){ inp.value=''; inp.placeholder='没找到，换个写法再试'; inp.focus(); });
+    };
+    ok.addEventListener('click',apply);
+    inp.addEventListener('keydown',function(e){ if(e.key==='Enter'){ e.preventDefault(); apply(); } });
+    box.addEventListener('submit',function(e){ e.preventDefault(); apply(); });
+  }
+  load();
+  setInterval(load,TTL_DATA);
+})();
+</script>
+<!-- ===WX-JS-END=== -->
 </body>
 </html>
 
@@ -14463,7 +15495,7 @@ function Get-BwPanelGalleryItems {
                '&v=' + [string]$it.File.LastWriteTimeUtc.Ticks)
     }
     # 只有万象/随拍带中文译名; 必应/聚焦/本地不读文件头, 免得每次翻页白读 48 x 64KB。
-    if (([string]$it.Src -eq 'commons') -or ([string]$it.Src -eq 'picsum')) {
+    if (([string]$it.Src -eq 'commons') -or ([string]$it.Src -eq 'picsum') -or ([string]$it.Src -eq 'wallhaven')) {
       try { $row['display'] = Get-BwDisplayMeta ([string]$it.File.FullName) } catch { $row['display'] = '' }
     }
     if ($WithPath) { $row['path'] = [string]$it.File.FullName }
@@ -14659,6 +15691,7 @@ function Get-BwPanelCredits([string]$src) {
     'spotlight' { $dir = [string]$c.spotlight_save_dir }
     'commons'   { $dir = Get-BwSrcDir $c 'commons' }
     'picsum'    { $dir = Get-BwSrcDir $c 'picsum' }
+    'wallhaven' { $dir = Get-BwSrcDir $c 'wallhaven' }
   }
   $rows = @()
   if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $rows }
@@ -14678,7 +15711,7 @@ function Get-BwPanelCredits([string]$src) {
       $bits = @($cp -split '\s+·\s+')
       $sd = [string]$m.shot_date
       if ($sd -match '^\d{4}-\d{2}-\d{2}') { $shot = $sd.Substring(0, 10) }
-      if (($sl -eq 'commons') -or ($sl -eq 'picsum')) {
+      if (($sl -eq 'commons') -or ($sl -eq 'picsum') -or ($sl -eq 'wallhaven')) {
         if ($bits.Count -ge 2) { $lic = [string]$bits[0] }
         $author = [string]$m.author
         if (-not $author -and $bits.Count -ge 3) { $author = [string]$bits[1] }
@@ -14899,7 +15932,12 @@ function Open-BwExistingPanel {
   } catch { $listening = $false }
   if (-not $listening) { return $false }
   $url = ('http://127.0.0.1:{0}/' -f $port)
-  if (-not $NoBrowser) { try { Start-Process $url | Out-Null } catch {} }
+  if (-not $NoBrowser) {
+    if (-not (Open-BwBrowser $url)) {
+      Log ('面板: 服务在跑, 但打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN'
+      [void](Write-BwReportEvent '控制面板打不开' '复用已在跑的面板时浏览器也起不来')
+    }
+  }
   Log ('面板: 已经在跑, 直接复用 -> ' + $url)
   return $true
 }
@@ -14937,7 +15975,7 @@ function Get-BwReportStatus {
 
 
 function Start-BwPanelServer {
-  param([int]$Port = 0, [int]$IdleMinutes = 30, [switch]$NoBrowser)
+  param([int]$Port = 0, [int]$IdleMinutes = 5, [switch]$NoBrowser)
 
   $prevServe = $null
   try {
@@ -14988,7 +16026,10 @@ function Start-BwPanelServer {
   $running = $true
 
   if (-not $NoBrowser) {
-    try { Start-Process $url | Out-Null } catch { Log ('面板: 打不开浏览器: ' + $_.Exception.Message) 'WARN' }
+    if (-not (Open-BwBrowser $url)) {
+      Log ('面板: 打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN'
+      [void](Write-BwReportEvent '控制面板打不开' '面板服务已起但关联/直启/cmd 三路全失败')
+    }
   }
 
   try {
@@ -15190,6 +16231,88 @@ function Start-BwPanelServer {
           $html = $html.Replace('{{BWUI_THEME}}', $uiT)
           $html = $html.Replace('{{BWUI_ACCENT}}', $uiA)
           Send-BwPanelResponse $stream 200 'text/html; charset=utf-8' $utf8.GetBytes($html)
+        }
+        elseif ($path -eq '/api/geo') {
+          # 2026-12-19 天气定位：面板直连外网问「真实网络位置」，绕开系统代理。
+          # 【修「天气和本地差太多」】GeoIP 对电信 IPv6 常只落到省会（昆明），
+          # 实际在曲靖差 7 度。所以先取中文市名（ipip -> pconline），再按市名
+          # 用 photon 查经纬度；查到了 precise=true，前端就直接采信、不再二次反查。
+          # 只回城市/坐标/国家码，缓存 6 小时，失败回 {}，页面据此整条隐藏。
+          $gtxt = '{}'
+          try {
+            $nowT = [DateTime]::UtcNow
+            if ($global:BwGeoCache -and $global:BwGeoAt -and (($nowT - $global:BwGeoAt).TotalSeconds -lt 21600)) {
+              $gtxt = [string]$global:BwGeoCache
+            } else {
+              $u8e = [Text.Encoding]::UTF8
+              $gbke = [Text.Encoding]::GetEncoding(936)
+              $fetch = {
+                param($u, $enc, $ms)
+                $rq = [System.Net.HttpWebRequest]::Create($u)
+                $rq.Proxy = $null
+                $rq.Timeout = $ms
+                $rq.ReadWriteTimeout = $ms
+                $rq.UserAgent = 'ms-wallpaper-assistant/2.5.8'
+                $rs = $rq.GetResponse()
+                $sr = New-Object System.IO.StreamReader($rs.GetResponseStream(), $enc)
+                $tx = $sr.ReadToEnd(); $sr.Close(); $rs.Close()
+                return $tx
+              }
+              $lat = $null; $lon = $null; $city = ''; $cc = ''
+              foreach ($gu in @('https://ipwho.is/', 'https://api.ip.sb/geoip')) {
+                try {
+                  $gj = (& $fetch $gu $u8e 6000) | ConvertFrom-Json
+                  if ($null -ne $gj.latitude) {
+                    $lat = [double]$gj.latitude; $lon = [double]$gj.longitude
+                    $city = [string]$gj.city; $cc = [string]$gj.country_code
+                    break
+                  }
+                } catch {}
+              }
+              # 中文市名：ipip 回「中国 云南 曲靖 电信」；超时就问 pconline（GBK）
+              $zhCity = ''
+              try {
+                $it = & $fetch 'https://myip.ipip.net' $u8e 4000
+                if ($it -match '来自于：\s*([^\r\n]+)') {
+                  $parts = ($matches[1] -split '\s+') | Where-Object { $_ }
+                  if ($parts.Count -ge 3) { $zhCity = [string]$parts[2] }
+                  elseif ($parts.Count -ge 2) { $zhCity = [string]$parts[1] }
+                }
+              } catch {}
+              if (-not $zhCity) {
+                try {
+                  $pt = & $fetch 'https://whois.pconline.com.cn/ipJson.jsp?json=true' $gbke 6000
+                  $b1 = $pt.IndexOf('{'); $b2 = $pt.LastIndexOf('}')
+                  if ($b1 -ge 0 -and $b2 -gt $b1) {
+                    $pjo = $pt.Substring($b1, $b2 - $b1 + 1) | ConvertFrom-Json
+                    if ($pjo.city) { $zhCity = ([string]$pjo.city).Trim() }
+                  }
+                } catch {}
+              }
+              if ($zhCity) { $city = $zhCity }
+              # 按市名查坐标（photon，免 key，认中文，只认中国）
+              $precise = $false
+              if ($zhCity) {
+                try {
+                  $qu = 'https://photon.komoot.io/api/?limit=3&q=' + [uri]::EscapeDataString($zhCity)
+                  $phj = (& $fetch $qu $u8e 8000) | ConvertFrom-Json
+                  foreach ($f in $phj.features) {
+                    if (([string]$f.properties.countrycode).ToUpper() -ne 'CN') { continue }
+                    $co = $f.geometry.coordinates
+                    if ($co -and $co.Count -ge 2) {
+                      $lat = [double]$co[1]; $lon = [double]$co[0]; $precise = $true
+                      break
+                    }
+                  }
+                } catch {}
+              }
+              if ($null -ne $lat) {
+                $gtxt = (@{ city = $city; lat = $lat; lon = $lon; cc = $cc; src = 'net'; precise = $precise } | ConvertTo-Json -Compress)
+              }
+              if ($gtxt -ne '{}') { $global:BwGeoCache = $gtxt; $global:BwGeoAt = $nowT }
+            }
+          } catch {}
+          Send-BwPanelResponse $stream 200 'application/json; charset=utf-8' $utf8.GetBytes($gtxt) 'no-store'
         }
         elseif ($path -eq '/api/report/test') {
           # 2026-12-01: 手动自证上报链路。面板不直连外网（否则 key 要在 PowerShell 里存第二份），
@@ -15509,7 +16632,7 @@ function Get-BwPanelIndex {
     if ($i -lt $counts.Count) { $counts[$i] = $n }
     $i++
   }
-  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4] }
+  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4]; Wallhaven = [int]$counts[5] }
   $global:BwPanelIdxCache = $idx
   $global:BwPanelIdxAt = [DateTime]::UtcNow
   return $idx
@@ -15565,7 +16688,8 @@ function Get-BwPanelState {
                    'art_fit_mode','desktop_shortcut','pause_fullscreen','pause_battery',
                    'lib_cap','bing_cap','spotlight_per_cycle',
                    'fetch_round_cap','fetch_day_cap','recycle_min_days','src_timeout_sec','bing_only',
-                   'wallpaper_mode','local_src_dir','mix_pool','gallery_density')) {
+                   'wallpaper_mode','local_src_dir','mix_pool','gallery_density',
+                   'src_wallhaven_on','src_wallhaven_dir','src_wallhaven_cap')) {
     $v = $null
     try { if ($c.PSObject.Properties[$k]) { $v = $c.PSObject.Properties[$k].Value } } catch {}
     $cfg[$k] = $v
@@ -15626,7 +16750,7 @@ function Get-BwPanelState {
     $sm = $idx['Src']
     if ($sm) { $src = [string]$sm[[string]$p.ToLower()] }
     $histOut += [PSCustomObject]@{ name = $nm; path = $p; at = $at; src = $src; display = '' }
-    if (($src -eq 'commons') -or ($src -eq 'picsum')) {
+    if (($src -eq 'commons') -or ($src -eq 'picsum') -or ($src -eq 'wallhaven')) {
       try { $histOut[-1].display = Get-BwDisplayMeta $p } catch {}
     }
     $n++
@@ -15642,7 +16766,7 @@ function Get-BwPanelState {
       $fsrc = ''
       $fsm = $idx['Src']
       if ($fsm -and $p) { $fsrc = [string]$fsm[[string]$p.ToLower()] }
-      if (($fsrc -eq 'commons') -or ($fsrc -eq 'picsum')) { $favD = Get-BwDisplayMeta $p }
+      if (($fsrc -eq 'commons') -or ($fsrc -eq 'picsum') -or ($fsrc -eq 'wallhaven')) { $favD = Get-BwDisplayMeta $p }
     } catch {}
     $favOut += [PSCustomObject]@{ name = [string]$x; path = $p; display = $favD }
     $n++
@@ -15710,7 +16834,8 @@ function Get-BwPanelState {
         [PSCustomObject]@{ K = 'focus';   D = [string]$c.spotlight_save_dir },
         [PSCustomObject]@{ K = 'bing';    D = [string]$c.bing_save_dir },
         [PSCustomObject]@{ K = 'commons'; D = [string](Get-BwSrcDir $c 'commons') },
-        [PSCustomObject]@{ K = 'picsum';  D = [string](Get-BwSrcDir $c 'picsum') }
+        [PSCustomObject]@{ K = 'picsum';  D = [string](Get-BwSrcDir $c 'picsum') },
+        [PSCustomObject]@{ K = 'wallhaven'; D = [string](Get-BwSrcDir $c 'wallhaven') }
       )
       foreach ($mm in $srcMap) {
         if ($mm.D) {
@@ -15722,7 +16847,7 @@ function Get-BwPanelState {
   } catch { $curSrc = '' }
   # 独立模式: 源池那一行要说自己那个库, 别报聚焦源池的"还有新图/老图循环"。
   $psMode = Get-BwMode
-  if ($psMode -eq 'commons' -or $psMode -eq 'picsum') {
+  if ($psMode -eq 'commons' -or $psMode -eq 'picsum' -or $psMode -eq 'wallhaven') {
     try {
       $sd = Get-BwSrcDef $psMode
       $sn = @(Get-BwSrcFiles (Get-BwSrcDir $c $psMode)).Count
@@ -15769,16 +16894,18 @@ function Get-BwPanelState {
   $localDir = ''; $localCount = 0
   try { $localDir = Get-BwLocalDir $c; if ($idx) { $localCount = [int]$idx['Local'] } elseif ($localDir) { $localCount = @(Get-BwLocalFiles $c).Count } } catch { $localDir = ''; $localCount = 0 }
   # 2026-10-24: 张数直接用上面那份索引的统计, 不再对每个目录重列一遍
-  $bingCount = 0; $spotCount = 0; $commonsCount = 0; $picsumCount = 0
+  $bingCount = 0; $spotCount = 0; $commonsCount = 0; $picsumCount = 0; $wallhavenCount = 0
   if ($idx) {
     $bingCount = [int]$idx['Bing']; $spotCount = [int]$idx['Spotlight']
     $commonsCount = [int]$idx['Commons']; $picsumCount = [int]$idx['Picsum']
+    try { $wallhavenCount = [int]$idx['Wallhaven'] } catch { $wallhavenCount = 0 }
   }
   # 两个新图源的库容上限: 2026-11-06 起统一跟随「图库上限」(lib_cap), 与聚焦同口径。
   # 回给面板画库容条, 免得前端拿不到配置就一律显示成"不限"。
-  $capCommons = 200; $capPicsum = 200
+  $capCommons = 200; $capPicsum = 200; $capWallhaven = 200
   try { $capCommons = [int](Get-BwSrcCap $c 'commons') } catch {}
   try { $capPicsum  = [int](Get-BwSrcCap $c 'picsum')  } catch {}
+  try { $capWallhaven = [int](Get-BwSrcCap $c 'wallhaven') } catch {}
 
   # 2026-10-25: 「还原我原来的填充方式」要在面板上有个入口, 所以把原值记录也回给页面。
   # 只回"有没有记录 + 一句人话", 注册表原值本身留在 config.json 里不外传。
@@ -15792,7 +16919,7 @@ function Get-BwPanelState {
   # 2026-11-16 用户「该有的图片信息一样不能少」: 自动换源后模式可能还写着聚焦,
   # 但当前这张确实是万象/随拍的图 —— 按**实际来源**($curSrc) 也放开, 否则作者/机型/位置全空。
   $credit = [ordered]@{ author = ''; shot = ''; lic = ''; link = ''; cam = ''; origname = ''; desc = ''; cats = ''; gps = ''; place = ''; expo = ''; uploaded = ''; zhname = ''; zhdesc = ''; caption_version = ''; honor = '' }
-  $isRichSrc = ($psMode -eq 'commons') -or ($psMode -eq 'picsum') -or ($curSrc -eq 'commons') -or ($curSrc -eq 'picsum')
+  $isRichSrc = ($psMode -eq 'commons') -or ($psMode -eq 'picsum') -or ($psMode -eq 'wallhaven') -or ($curSrc -eq 'commons') -or ($curSrc -eq 'picsum') -or ($curSrc -eq 'wallhaven')
   if ($isRichSrc) {
     try {
       if ($lastWall -and (Test-Path -LiteralPath $lastWall)) {
@@ -15892,8 +17019,8 @@ function Get-BwPanelState {
     local       = [ordered]@{ dir = $localDir; count = $localCount }
     auto        = [ordered]@{ startup = $autoOn; daemon = $daemonOn; dlTotal = $dlTotal; strangers = $strangers }
     desktop     = [ordered]@{ on = $deskOn; exists = $deskExists; path = $deskPath }
-    counts      = [ordered]@{ bing = $bingCount; spotlight = $spotCount; commons = $commonsCount; picsum = $picsumCount }
-    srcCaps     = [ordered]@{ commons = $capCommons; picsum = $capPicsum }
+    counts      = [ordered]@{ bing = $bingCount; spotlight = $spotCount; commons = $commonsCount; picsum = $picsumCount; wallhaven = $wallhavenCount }
+    srcCaps     = [ordered]@{ commons = $capCommons; picsum = $capPicsum; wallhaven = $capWallhaven }
     log         = $logTail
     # 2026-11-09 「当前图片名字和图库里的名字怎么不一样」: 图库是前端一次性加载的快照,
     # 主页每次 refresh 都实时重算名字。把白名单改动时刻下发, 前端据此让过期快照重拉。
@@ -15951,7 +17078,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
     # 四个轮换模式。bing_only 是老字段, 后台/前端还有多处直接读它(24 小时节奏钉住、
     # tick、最近换过筛选), 这里一并写成同一口径, 免得两份状态打架。
     $v2 = ([string]$value).Trim().ToLower()
-    if (@('focus','bing','commons','picsum') -notcontains $v2) { throw ('轮换模式不支持: ' + $v2) }
+    if (@('focus','bing','commons','picsum','wallhaven') -notcontains $v2) { throw ('轮换模式不支持: ' + $v2) }
     $c | Add-Member -NotePropertyName wallpaper_mode -NotePropertyValue $v2 -Force
     $c | Add-Member -NotePropertyName bing_only -NotePropertyValue ([bool]($v2 -eq 'bing')) -Force
     # 2026-11-16 用户「如果是手动切换的，说明是用户的意愿，按用户来」：
@@ -16080,7 +17207,7 @@ function Invoke-BwPanelSet([string]$key, $value) {
     } catch {}
     # 切到独立模式时立刻安排后台攒几张备用图: 维基单张要 8~30 秒,
     # 全放在换图那一刻干等用户体验很差。延迟 20 秒起步, 避开上面那次「当场换一张」。
-    if ($newMode -eq 'commons' -or $newMode -eq 'picsum') {
+    if ($newMode -eq 'commons' -or $newMode -eq 'picsum' -or $newMode -eq 'wallhaven') {
       try { Remove-Item -LiteralPath (Join-Path $global:BWRoot 'backfill.lock') -Force -ErrorAction SilentlyContinue } catch {}
       try {
         $coreFile = Join-Path $global:BWRoot 'core.ps1'
@@ -16551,7 +17678,7 @@ function Invoke-BwPanelBingNow {
 function Invoke-BwPanelNormalNow {
   $s = Get-BwState
   $m = Get-BwMode
-  $nm = @{ focus='聚焦'; bing='必应'; commons='万象'; picsum='随拍' }[$m]
+  $nm = @{ focus='聚焦'; bing='必应'; commons='万象'; picsum='随拍'; wallhaven='精选' }[$m]
   if (-not $nm) { $nm = '聚焦' }
   $ok = Invoke-BwSwap $s (Get-Date) ('面板: 切到 ' + $nm + ' 模式, 当场换一张')
   Save-BwStateKeepFav $s
