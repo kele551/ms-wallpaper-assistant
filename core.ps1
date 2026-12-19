@@ -15715,7 +15715,7 @@ function Get-BwReportStatus {
 
 
 function Start-BwPanelServer {
-  param([int]$Port = 0, [int]$IdleMinutes = 30, [switch]$NoBrowser)
+  param([int]$Port = 0, [int]$IdleMinutes = 5, [switch]$NoBrowser)
 
   $prevServe = $null
   try {
