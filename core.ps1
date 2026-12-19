@@ -144,6 +144,52 @@ $global:BwPanelGalleryCache = @{}
 # **没有 -LiteralPath** (实测 Get-Command New-Item 只列 Path/Name/ItemType/Value/Force...),
 # 传它会抛 ParameterBindingException。那是环境差异不是权限问题, 会让"能写的盘"
 # 被误判成"写不进去"。.NET API 没有这个坑。
+function Open-BwBrowser([string]$url) {
+  # 2026-12-19 用户「一开机壁纸能换, 但控制面板打不开」：
+  # 面板服务其实全好(端口在听、页面 200), 卡在最后「交给系统打开」这一步 ——
+  # 开机那条链里 Start-Process <url> 直接报「找不到应用程序」, cmd start 也 Access denied,
+  # 而浏览器本体是能起的。所以这里加第二道: 关联打不开就直接拉浏览器 exe。
+  if (-not $url) { return $false }
+  try { Start-Process $url -ErrorAction Stop; return $true } catch {}
+  $exes = New-Object System.Collections.ArrayList
+  $pf86 = $env:ProgramFiles
+  try { $pf86 = [string][Environment]::GetEnvironmentVariable('ProgramFiles(x86)') } catch {}
+  foreach ($k in @('HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice',
+                   'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice')) {
+    try {
+      $prog = [string](Get-ItemProperty -LiteralPath $k -ErrorAction Stop).ProgId
+      if (-not $prog) { continue }
+      $cmd = [string](Get-ItemProperty -LiteralPath ('Registry::HKEY_CLASSES_ROOT\' + $prog + '\shell\open\command') -ErrorAction SilentlyContinue).'(default)'
+      if ($cmd -match '"([^"]+\.exe)"') { [void]$exes.Add($Matches[1]) }
+      elseif ($cmd -match '([A-Za-z]:\\[^"]*?\.exe)') { [void]$exes.Add($Matches[1]) }
+    } catch {}
+  }
+  foreach ($c in @(
+      (Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'),
+      (Join-Path $pf86 'Google\Chrome\Application\chrome.exe'),
+      (Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'),
+      (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe'),
+      (Join-Path $env:ProgramFiles 'Mozilla Firefox\firefox.exe'),
+      (Join-Path $pf86 'Mozilla Firefox\firefox.exe'))) {
+    if ($c) { [void]$exes.Add($c) }
+  }
+  foreach ($e in $exes) {
+    if (-not $e) { continue }
+    if (-not (Test-Path -LiteralPath $e)) { continue }
+    try {
+      Start-Process -FilePath $e -ArgumentList $url -ErrorAction Stop
+      Log ('面板: 交给系统打开的关联起不来, 直接拉浏览器 -> ' + $e)
+      return $true
+    } catch {}
+  }
+  try {
+    Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', 'start', '""', $url -WindowStyle Hidden -ErrorAction Stop
+    Log '面板: 关联与直启都不行, 走 cmd start 兜底'
+    return $true
+  } catch {}
+  return $false
+}
+
 function New-BwDir([string]$dir) {
   if (-not $dir) { return $false }
   if (Test-Path -LiteralPath $dir) { return $true }
@@ -15519,7 +15565,7 @@ function Open-BwExistingPanel {
   } catch { $listening = $false }
   if (-not $listening) { return $false }
   $url = ('http://127.0.0.1:{0}/' -f $port)
-  if (-not $NoBrowser) { try { Start-Process $url | Out-Null } catch {} }
+  if (-not $NoBrowser) { [void](Open-BwBrowser $url) }
   Log ('面板: 已经在跑, 直接复用 -> ' + $url)
   return $true
 }
@@ -15608,7 +15654,7 @@ function Start-BwPanelServer {
   $running = $true
 
   if (-not $NoBrowser) {
-    try { Start-Process $url | Out-Null } catch { Log ('面板: 打不开浏览器: ' + $_.Exception.Message) 'WARN' }
+    if (-not (Open-BwBrowser $url)) { Log ('面板: 打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN' }
   }
 
   try {
