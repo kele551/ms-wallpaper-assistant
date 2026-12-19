@@ -209,6 +209,12 @@ def main():
             zp = os.path.join(HERE, 'MSWallpaperAssistant-v{}.zip'.format(version))
             with zipfile.ZipFile(zp, 'w', zipfile.ZIP_DEFLATED) as z:
                 z.write(tagged, EXE_STEM + '.exe')          # 包内用固定名, 客户不用挑
+                # 2026-12-19: 必须和 exe 一起发。.NET Framework 会把 F 盘这类盘符
+                # 当成"网络位置", 不加这个 .config 就拒绝加载 pythonnet 的程序集,
+                # 面板原生窗口起不来、退化成开浏览器, 关掉页面后 250MB 的服务还在。
+                cfg = os.path.join(HERE, EXE_STEM + '.exe.config')
+                if os.path.isfile(cfg):
+                    z.write(cfg, EXE_STEM + '.exe.config')
                 z.write(os.path.join(HERE, '使用说明.txt'), '使用说明.txt')
             outs.append(zp)
         print('')
