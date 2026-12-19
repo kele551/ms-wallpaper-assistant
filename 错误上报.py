@@ -46,7 +46,7 @@ _PROJECT = 'wallpaper'          # 各项目复制后只改这一行
 _FIELDS_V1 = ('project', 'report_id', 'event', 'exc_type', 'stack_tail',
               'version', 'build_id', 'provider', 'day')
 _FIELDS_V2 = _FIELDS_V1 + ('fingerprint', 'kind', 'severity', 'session_id',
-                           'os', 'arch', 'breadcrumbs',
+                           'os', 'arch', 'breadcrumbs', 'device',
                            'diag_mode', 'diag_elapsed_s', 'diag_timeout_s', 'diag_fallback')
 
 # 脱敏正则：命中即替换为占位，绝不外发原文
@@ -93,6 +93,8 @@ _rate = {'win': 0, 'n': 0}
 _queue = []
 _preview = {}
 _schema_v2 = None        # None=未知; True=新库; False=旧库
+_device_cache = ''       # 本机匿名指纹（懒算，见 _device_id）
+_device_col = True       # 库里有没有 device 列；服务端报缺列后置 False
 _cap_checked = 0.0
 _worker = None
 _stopping = False
@@ -337,6 +339,43 @@ def _enqueue(row, delay=0, kind=''):
     _ensure_worker()
 
 
+def _device_id():
+    """本机匿名指纹：机器名 + 系统 MachineGuid 加盐取 hash，只发 12 位十六进制。
+
+    用途是分发给多人后能把上报按设备分开，同时不暴露机器名、用户名或任何原文；
+    同一台机器在同一盐下永远算出同一个值，跨项目一致（2026-12-19 用户「加」）。
+    """
+    global _device_cache
+    if _device_cache:
+        return _device_cache
+    parts = []
+    try:
+        parts.append(platform.node() or '')
+    except Exception:
+        pass
+    try:
+        if platform.system() == 'Windows':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r'SOFTWARE\Microsoft\Cryptography') as k:
+                parts.append(str(winreg.QueryValueEx(k, 'MachineGuid')[0]))
+        else:
+            for f in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+                try:
+                    with open(f, 'r', encoding='utf-8', errors='replace') as fh:
+                        v = fh.read().strip()
+                    if v:
+                        parts.append(v)
+                        break
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    raw = 'bw-err-v1|' + '|'.join(p for p in parts if p)
+    _device_cache = hashlib.sha256(raw.encode('utf-8', 'replace')).hexdigest()[:12]
+    return _device_cache
+
+
 def _missing_col(detail):
     """从 PostgREST 的 400 里抠出到底哪个列不存在（拿不到就空串）。"""
     m = re.search(r"['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s+column", detail or '')
@@ -380,7 +419,7 @@ def _send(row):
 
 
 def _worker_loop():
-    global _last
+    global _last, _device_col
     while not _stopping:
         item = None
         now = time.time()
@@ -414,6 +453,15 @@ def _worker_loop():
         ok, msg, missing, detail = _send(row)
         if missing and _schema_v2 is not False:
             col = _missing_col(detail)
+            # 库里还没建 device 列：剥掉这列照发，并记住不再带，绝不因此丢整条。
+            if col == 'device' or (not col and 'device' in detail):
+                _device_col = False
+                item['row'] = {k: v for k, v in raw.items() if k != 'device'}
+                item['tries'] += 1
+                item['next'] = time.time() + 2
+                with _lock:
+                    _queue.append(item)
+                continue
             # 只差诊断扩展列（diag_*）时，v2 核心列其实都在 —— 去掉这几列照发，
             # 绝不因为库里没建 diag_* 就把整台机器永久降级成 9 字段（那样指纹/kind 全丢）。
             if col.startswith('diag_') or ('diag' in detail and col):
@@ -573,6 +621,8 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
         }
         keep = _FIELDS_V1 if _schema_v2 is False else _FIELDS_V2
         row = {k: v for k, v in row.items() if k in keep}
+        if keep is _FIELDS_V2 and _device_col:
+            row['device'] = _device_id()
         with _lock:
             _preview = row
         _wjson(_PREVIEW_NAME, row)

@@ -190,6 +190,25 @@ function Open-BwBrowser([string]$url) {
   return $false
 }
 
+function Get-BwDeviceId {
+  # 本机匿名指纹：机器名 + MachineGuid 加盐取 hash，只发 12 位十六进制。
+  # 分发给多人后靠它把上报按设备分开，同时不暴露机器名/用户名原文（2026-12-19）。
+  if ($global:BwDeviceId) { return $global:BwDeviceId }
+  $raw = 'bw-err-v1|'
+  try { $raw += [string]$env:COMPUTERNAME } catch {}
+  try {
+    $g = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction SilentlyContinue).MachineGuid
+    if ($g) { $raw += '|' + [string]$g }
+  } catch {}
+  try {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw))
+    $hex = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    $global:BwDeviceId = $hex.Substring(0, 12)
+  } catch { $global:BwDeviceId = 'unknown' }
+  return $global:BwDeviceId
+}
+
 function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error') {
   # 2026-12-19 用户「控制面板打不开不能上传错误应该修复」：
   # 面板/浏览器起不来以前只记 WARN 日志，云端错误库看不到。这里由 core.ps1 自己 POST 一行。
@@ -243,8 +262,16 @@ function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'e
       kind = $kind
       severity = $severity
     }
+    if (-not $global:BwNoDevice) { $row['device'] = (Get-BwDeviceId) }
     $line = ($row | ConvertTo-Json -Compress)
     $sent = (& $post $line)
+    if (-not $sent -and $row.Contains('device')) {
+      # 库里可能还没建 device 列：剥掉这列重发一次，成功就记住以后不再带，绝不因为这一列丢整条
+      $row.Remove('device')
+      $line = ($row | ConvertTo-Json -Compress)
+      $sent = (& $post $line)
+      if ($sent) { $global:BwNoDevice = $true }
+    }
     if (-not $sent) { [void]$left.Add($line) }
   }
 
