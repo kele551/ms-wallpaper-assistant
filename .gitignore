@@ -26,6 +26,11 @@ __pycache__/
 
 # 备份
 *.bak
+*.bak-*
+# 2026-12-19 运行时产物（本机缓存/面板状态/错误摘要，不入库）
+nominatim_cache.json
+panel.serve.json
+错误摘要.json
 # 本机会话级工作快照（个人数据/回填映射等，不入库）
 backup/
 
