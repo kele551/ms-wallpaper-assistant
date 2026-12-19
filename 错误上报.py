@@ -58,6 +58,7 @@ _RE_EMAIL = re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
 _RE_TOKEN = re.compile(r'(?i)(token|key|secret|auth|bearer|password|passwd)[=: ]+[A-Za-z0-9._\-]{6,}')
 
 _CFG_NAME = '错误上报.local.json'
+_EVENT_NAME = '上报事件.jsonl'   # PowerShell 侧（core.ps1）append 的事件，本模块接管发出去
 _QUEUE_NAME = '上报队列-main.jsonl'
 _PREVIEW_NAME = '上报预览-main.json'
 _STATUS_NAME = '上报状态-main.json'
@@ -592,6 +593,69 @@ def report(event, exc=None, base='', cache_dir='', version='', build_id='',
 
 # --------------------------------------------------------------------------- 生命周期
 
+def _drain_events():
+    """把 core.ps1 追加的「上报事件.jsonl」转成正式上报。
+
+    2026-12-19 用户「控制面板打不开不能上传错误应该修复」：core.ps1 是 PowerShell，
+    既没有 Python 运行时，也不该在 PS 里存第二份 key。所以它只往数据目录 append 一行
+    {"event","detail","kind","severity","ts","pid"}，由这里（复用脱敏/限频/离线退避
+    队列）接管发送。先 os.replace 抢占再读：GUI 与守护两个进程同时看到，也只有一方能拿到。
+    """
+    d = _dir()
+    if not d:
+        return
+    src = os.path.join(d, _EVENT_NAME)
+    if not os.path.isfile(src):
+        return
+    tmp = '%s.take-%d' % (src, os.getpid())
+    try:
+        os.replace(src, tmp)
+    except Exception:
+        return
+    rows = []
+    try:
+        with open(tmp, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+    except Exception:
+        pass
+    finally:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+    for r in rows[-20:]:
+        try:
+            ev = str(r.get('event') or '')[:80]
+            if not ev:
+                continue
+            report(ev, base=d, cache_dir=d,
+                   kind=str(r.get('kind') or 'error')[:16],
+                   severity=str(r.get('severity') or 'error')[:16],
+                   diag={'mode': str(r.get('detail') or '')[:40],
+                         'fallback': str(r.get('fallback') or '')[:24]})
+        except Exception:
+            pass
+
+
+def _watch_events(interval=5.0):
+    """事件看门狗：每 5 秒扫一次「上报事件.jsonl」。异常全吞。"""
+    while not _stopping:
+        try:
+            _drain_events()
+        except Exception:
+            pass
+        time.sleep(interval)
+
+
 def install(base='', cache_dir='', version='', build_id='', provider='', role='main'):
     """装钩子：崩溃兜底 + 会话心跳 + 队列恢复。可重复调用，只生效一次。"""
     global _base, _cache_dir, _version, _build_id, _provider, _role
@@ -644,6 +708,11 @@ def install(base='', cache_dir='', version='', build_id='', provider='', role='m
             pass
         atexit.register(shutdown)
         _ensure_worker()
+        try:
+            threading.Thread(target=_watch_events, name='ReportEventWatch',
+                             daemon=True).start()
+        except Exception:
+            pass
         if enabled(_base, _cache_dir):
             threading.Thread(target=lambda: _switch_enabled(
                 _load(_base, _cache_dir) or {}), daemon=True).start()
