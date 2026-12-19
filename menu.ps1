@@ -97,7 +97,7 @@ if ($gui -or -not $noBrowser) {
   if ($reused) { exit 0 }
 }
 try {
-  [void](Start-BwPanelServer -IdleMinutes 30 -NoBrowser:$noBrowser)
+  [void](Start-BwPanelServer -IdleMinutes 5 -NoBrowser:$noBrowser)
   exit 0
 } catch {
   Log ('控制台起不来: ' + $_.Exception.Message) 'ERROR'
