@@ -190,6 +190,73 @@ function Open-BwBrowser([string]$url) {
   return $false
 }
 
+function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error') {
+  # 2026-12-19 用户「控制面板打不开不能上传错误应该修复」：
+  # 面板/浏览器起不来以前只记 WARN 日志，云端错误库看不到。这里由 core.ps1 自己 POST 一行。
+  # 为什么不走 Python 上报模块：错误上报.py 是被 --hidden-import 编进 exe 的 PYZ 的，
+  # frozen 下 import 命中的是内嵌旧副本，热更换外部 .py 对它不生效（实测 2026-12-19）。
+  # 只发快照里确实存在的列（9 个 v1 字段 + kind/severity），不发 diag_*（库还没建这几列）。
+  # 失败（开机代理未就绪等）就落到 上报待发.jsonl，下次调用先补发，绝不丢。
+  $dir = $global:BWRoot
+  if (-not $dir) { return $false }
+  $url = 'https://llemyzdbfxwzpnmwviwy.supabase.co/rest/v1/errors'
+  # 与 错误上报.py 内置的是同一把 publishable key（RLS 只写不可读，可公开）
+  $key = 'sb_publishable_tuepS2QT3eMYlKPq1KRWvg_uBv925I2'
+  $pend = Join-Path $dir '上报待发.jsonl'
+  $hdr = @{ apikey = $key; Authorization = ('Bearer ' + $key) }
+  $enc = New-Object System.Text.UTF8Encoding($false)
+
+  $post = {
+    param([string]$line)
+    try {
+      Invoke-RestMethod -Uri $url -Method Post -Headers $hdr -ContentType 'application/json; charset=utf-8' -Body ([System.Text.Encoding]::UTF8.GetBytes($line)) -TimeoutSec 8 | Out-Null
+      return $true
+    } catch { return $false }
+  }
+
+  # ① 先补发积压（开机那次发不出去的）
+  $left = New-Object System.Collections.ArrayList
+  if (Test-Path -LiteralPath $pend) {
+    try {
+      foreach ($ln in @(Get-Content -LiteralPath $pend -Encoding UTF8)) {
+        if (-not $ln) { continue }
+        if (-not (& $post $ln)) { [void]$left.Add($ln) }
+      }
+    } catch {}
+  }
+
+  # ② 再发本条
+  $sent = $false
+  if ($event) {
+    $ver = ''
+    try { $ver = [string]$global:BWVersion } catch {}
+    $row = [ordered]@{
+      project = 'wallpaper'
+      report_id = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
+      event = $event
+      exc_type = ''
+      stack_tail = [string]$detail
+      version = $ver
+      build_id = $ver
+      provider = 'wallpaper'
+      day = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+      kind = $kind
+      severity = $severity
+    }
+    $line = ($row | ConvertTo-Json -Compress)
+    $sent = (& $post $line)
+    if (-not $sent) { [void]$left.Add($line) }
+  }
+
+  # ③ 回写队列（最多留 20 条，防无限堆）
+  try {
+    if ($left.Count -gt 20) { $left = $left[($left.Count - 20)..($left.Count - 1)] }
+    if ($left.Count -gt 0) { [IO.File]::WriteAllText($pend, (($left -join "`n") + "`n"), $enc) }
+    elseif (Test-Path -LiteralPath $pend) { Remove-Item -LiteralPath $pend -Force }
+  } catch {}
+  return $sent
+}
+
 function New-BwDir([string]$dir) {
   if (-not $dir) { return $false }
   if (Test-Path -LiteralPath $dir) { return $true }
@@ -15565,7 +15632,12 @@ function Open-BwExistingPanel {
   } catch { $listening = $false }
   if (-not $listening) { return $false }
   $url = ('http://127.0.0.1:{0}/' -f $port)
-  if (-not $NoBrowser) { [void](Open-BwBrowser $url) }
+  if (-not $NoBrowser) {
+    if (-not (Open-BwBrowser $url)) {
+      Log ('面板: 服务在跑, 但打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN'
+      [void](Write-BwReportEvent '控制面板打不开' '复用已在跑的面板时浏览器也起不来')
+    }
+  }
   Log ('面板: 已经在跑, 直接复用 -> ' + $url)
   return $true
 }
@@ -15654,7 +15726,10 @@ function Start-BwPanelServer {
   $running = $true
 
   if (-not $NoBrowser) {
-    if (-not (Open-BwBrowser $url)) { Log ('面板: 打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN' }
+    if (-not (Open-BwBrowser $url)) {
+      Log ('面板: 打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN'
+      [void](Write-BwReportEvent '控制面板打不开' '面板服务已起但关联/直启/cmd 三路全失败')
+    }
   }
 
   try {
