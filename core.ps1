@@ -1978,7 +1978,10 @@ if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' +
       if (-not $Quiet) { Write-Host ('  升级源缺少 ' + $nm + ' 的 sha256, 拒绝升级(保持旧版)') -ForegroundColor Red }
       return $false
     }
-    $bytes = if ($Animated) { Get-BwBytesAnimated $url 60 ('下载 ' + $nm) 2 3 } else { Get-BwBytes $url }
+    # 2026-12-21 issue #12/#13 发包实测: core.ps1 已经 1MB 多，raw 慢网口要 60 秒上下，
+    # 原来用默认 20 秒超时 -> "下载 core.ps1 没成功, 保持旧版"，用户永远收不到热更。
+    # 脚本热更不是抓图，慢一点没关系，给足 90 秒。
+    $bytes = if ($Animated) { Get-BwBytesAnimated $url 60 ('下载 ' + $nm) 2 3 } else { Get-BwBytes $url 90 }
     if (-not $bytes) { Log ('升级失败: 下载 ' + $nm + ' 没成功, 保持旧版'); if (-not $Quiet) { Write-Host ('  下载 ' + $nm + ' 失败, 保持旧版') -ForegroundColor Yellow }; return $false }
     $got = Get-BwSha256Hex $bytes
     if ($got -ne $want) {

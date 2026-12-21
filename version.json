@@ -4,7 +4,7 @@
   "notes": "修复收藏/最近换过的图被移进「已看过」后面板收藏为空；英文标题的聚焦图补中文名，不再大量重名",
   "scripts": {
     "core.ps1": {
-      "sha256": "EAFB6A1134DBE9AB05417E5C4D81295F948A32D94304470A8E311F49186035FD",
+      "sha256": "771EC6594433B7AD41DB5D520FF91D24B79DF1B12DE99B97B2DF6DC66A1157D6",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {
