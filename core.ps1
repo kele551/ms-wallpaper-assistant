@@ -1943,7 +1943,19 @@ function Invoke-BwScriptUpdate {
   $lau = Get-BwLauncherVer
   $minL = ''
   try { if ($info.PSObject.Properties['min_launcher']) { $minL = [string]$info.min_launcher } } catch {}
-  $needLau = [bool]($minL -and $lau -and ((Compare-BwVer $minL $lau) -gt 0))
+  # 2026-12-21 (第二轮): 老脚本(<=2.5.11)一看到 min_launcher 比本机高就直接 return —— 脚本也不装、
+  # 主程序也不下, 于是"带修复的新脚本"永远进不了那台机器(实测: 20:53 那条"转去自动覆盖主程序"之后
+  # 直接"主程序下载没成功, 保持旧版")。所以线上 min_launcher 固定留在 2.5.9(所有 2.5.9 主程序都过得了
+  # 这一关, 老脚本照旧先把脚本装进来), 改用新增的 launcher_version 表达"主程序该到哪个版本":
+  # 老脚本不认识这个字段 = 不挡路; 新脚本认识 = 装完脚本顺手把主程序也覆盖掉。
+  $tgtLau = $minL
+  try {
+    if ($info.PSObject.Properties['launcher_version']) {
+      $lv = [string]$info.launcher_version
+      if ($lv -and (($tgtLau -eq '') -or ((Compare-BwVer $lv $tgtLau) -gt 0))) { $tgtLau = $lv }
+    }
+  } catch {}
+  $needLau = [bool]($tgtLau -and $lau -and ((Compare-BwVer $tgtLau $lau) -gt 0))
   if ((Compare-BwVer ([string]$info.version) $local) -le 0) {
     # 2026-10-05 修: 版本横幅要放在"是否真的需要升级"判断**之后**。
     # 本机脚本比升级源新时(例如刚热更过、而线上还没发新版), 原来会画出
@@ -1953,8 +1965,8 @@ function Invoke-BwScriptUpdate {
     Log ('升级检查: 脚本已是最新 (本机脚本 ' + $local + ', 升级源 ' + $info.version + ')')
     if (-not $Quiet) { Write-Host ('  脚本已是最新版 v' + $local) -ForegroundColor Green }
     if (-not $needLau) { return $false }
-    Log ('升级: 脚本已最新(v' + $local + '), 但要求主程序 v' + $minL + ' 以上 (本机 v' + $lau + '), 转去自动覆盖主程序')
-    if (-not $Quiet) { Write-Host ('  脚本已最新, 主程序要从 v' + $lau + ' 升到 v' + $minL) -ForegroundColor Yellow }
+    Log ('升级: 脚本已最新(v' + $local + '), 但要求主程序 v' + $tgtLau + ' 以上 (本机 v' + $lau + '), 转去自动覆盖主程序')
+    if (-not $Quiet) { Write-Host ('  脚本已最新, 主程序要从 v' + $lau + ' 升到 v' + $tgtLau) -ForegroundColor Yellow }
     return (Invoke-BwLauncherUpdate -Quiet:$Quiet -Info $info -Animated:$Animated -ReopenMenu:$ReopenMenu)
   }
   if ($Animated) { Show-BwUpGradeHead $local ([string]$info.version) }
@@ -2050,7 +2062,7 @@ if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' +
   # 原来这里直接 return, 主程序那一关永远等"下一次运行", 而下次运行又先撞 min_launcher,
   # 于是能升脚本、永远升不了主程序。
   if ($needLau) {
-    Log ('升级: 脚本已更新到 v' + $info.version + ', 继续把主程序升到 v' + $minL + ' 以上 (本机 v' + $lau + ')')
+    Log ('升级: 脚本已更新到 v' + $info.version + ', 继续把主程序升到 v' + $tgtLau + ' 以上 (本机 v' + $lau + ')')
     return (Invoke-BwLauncherUpdate -Quiet:$Quiet -Info $info -Animated:$Animated -ReopenMenu:$ReopenMenu)
   }
   return $true
