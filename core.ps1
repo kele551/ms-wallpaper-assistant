@@ -4702,6 +4702,28 @@ function Get-BwZhYoudao([string]$text) {
 # 2026-11-06 用户「给翻译加一道语序整理」：机器直译常把状语甩在句尾
 #（"…在晚上从千禧桥"），读着像外文。这里给两个引擎的译文打分，取更通顺的一份。
 # 打分只做粗排：中文越多信息越全；"在"和"的"堆太多、连环状语、残留外文，都要扣分。
+# 【2026-12-21 issue #13】聚焦图补中文名的兜底翻译通道。
+# 实测（本机 2026-12-21）：transmart.qq.com / translate.googleapis.com 连不上（HTTP 000 超时），
+# aidemo.youdao.com 已经改成要登录（{"code":401,"msg":"not login"}），两家老通道全挂。
+# MyMemory 免 Key、直连可用（"Remains of Atlantis" -> 亚特兰蒂斯的遗迹），拿来给聚焦图补名。
+# 只走聚焦命名这一条路，不动万象/随拍既有的命名口径。
+function Get-BwZhMyMemory([string]$text) {
+  if (-not $text) { return '' }
+  $q = [uri]::EscapeDataString($text)
+  for ($i = 0; $i -lt 2; $i++) {
+    if ((Get-BwLeftCap 10) -le 0) { return '' }
+    $r = Get-BwText ('https://api.mymemory.translated.net/get?q=' + $q + '&langpair=en%7Czh-CN') 10
+    if ($r) {
+      try {
+        $j = $r | ConvertFrom-Json
+        $t = [string]$j.responseData.translatedText
+        if ($t -and ([string]$j.responseStatus -eq '200')) { return $t }
+      } catch {}
+    }
+    Start-Sleep -Milliseconds 700
+  }
+  return ''
+}
 function Get-BwZhScore([string]$s) {
   if (-not $s) { return -999.0 }
   $p = 100.0 * (Get-BwZhRatio $s)
@@ -9248,8 +9270,7 @@ function Invoke-BwSpotBackfill([int]$count, [switch]$Force, [string]$Mode, [swit
       }
       Log ('后台补货结束(' + $mk + ' 模式): 库中现有 ' + @(Get-BwSrcFiles (Get-BwSrcDir $c $mk)).Count + ' 张')
       return
-    }
-    # focus(默认): 聚焦 + 所有开着的新图源一起补(老行为, 混合池)
+    }    # focus(默认): 聚焦 + 所有开着的新图源一起补(老行为, 混合池)
     # 记下"下载之前库里有哪些", 下完一比就知道这次新下了哪几张
     $snap = Get-BwLibNameSet
     # 2026-10-09 用户要求"只在库低于阈值时补货": 阈值就是库上限 —— 库已经满了还去下载,
@@ -9295,6 +9316,9 @@ function Invoke-BwSpotBackfill([int]$count, [switch]$Force, [string]$Mode, [swit
       }
       Save-BwState $s
     }
+    # 【2026-12-21 issue #13】补货收尾顺手把库里英文标题的图补上中文显示名（只写映射表，不改文件名）。
+    # 放在补货进程里：这里没有换图截止时间，翻译慢一点也没事，不会拖住用户按【换一张】。
+    try { Repair-BwSpotZhNames 8 } catch {}
     Log ('后台补货结束: 库中现有 ' + @(Get-BwSpotlightAll).Count + ' 张')
   } catch { Log ('后台补货异常: ' + $_.Exception.Message) }
 }
@@ -10677,6 +10701,141 @@ function Get-SpotlightName($it) {
   $h = Get-BwHash (($it.slug) + '|' + ($it.url))
   return ('{0}_{1}_{2}_{3}.jpg' -f (Get-Date -Format 'yyyy-MM-dd'), $t, $h, $it.slug)
 }
+# ---- 聚焦图的中文显示名 (issue #13, 2026-12-21) ----
+# 聚焦抓图按 spotlight_regions 轮换区域，只有中文区域返回中文标题，其余区域直接把英文标题
+# 当文件名；面板前端只好拿 12 个固定兜底名按文件名 hash 分配，几百张图撞成一堆「海岸云影」。
+# 这里落一张 slug -> 中文名 的小表（spot-zh.json）：
+#   · 新抓的图当场翻，文件名直接用中文；
+#   · 老图由后台补货慢慢补翻 —— **不改文件名**。改名会动 favorites/history 里记着的名字，
+#     为了一条显示名去动用户账本不值当；显示名走这张表就够。
+$global:BwSpotZh = $null
+function Get-BwSpotZhPath { return (Join-Path ([string]$global:BWRoot) 'spot-zh.json') }
+function Get-BwSpotZhTable {
+  if ($null -ne $global:BwSpotZh) { return $global:BwSpotZh }
+  $m = @{}
+  try {
+    $p = Get-BwSpotZhPath
+    if (Test-Path -LiteralPath $p) {
+      $o = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) | ConvertFrom-Json
+      foreach ($pp in @($o.PSObject.Properties)) {
+        if ($pp.Name -and $pp.Value) { $m[([string]$pp.Name).ToLower()] = [string]$pp.Value }
+      }
+    }
+  } catch {}
+  $global:BwSpotZh = $m
+  return $m
+}
+function Save-BwSpotZhTable {
+  try {
+    $m = Get-BwSpotZhTable
+    $o = [ordered]@{}
+    foreach ($k in @($m.Keys)) { if ($m[$k]) { $o[[string]$k] = [string]$m[$k] } }
+    $txt = ($o | ConvertTo-Json -Depth 3 -Compress)
+    $p = Get-BwSpotZhPath
+    $tmp = $p + '.tmp'
+    [IO.File]::WriteAllText($tmp, $txt, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $p -Force
+  } catch {}
+}
+function Set-BwSpotZhName([string]$slug, [string]$name) {
+  if (-not $slug -or -not $name) { return }
+  $m = Get-BwSpotZhTable
+  $m[([string]$slug).ToLower()] = [string]$name
+  Save-BwSpotZhTable
+}
+function Get-BwSpotZhByKey([string]$key) {
+  if (-not $key) { return '' }
+  $m = Get-BwSpotZhTable
+  $k = ([string]$key).ToLower()
+  if ($m.ContainsKey($k)) { return [string]$m[$k] }
+  return ''
+}
+# 英文标题 -> 中文名。翻不出来 / 不成句 / 还夹着拉丁字母，一律返回空串：
+# 宁可界面显示英文原名（每张都不一样，至少不重名），也绝不编一个假中文名。
+function ConvertTo-BwSpotZhName([string]$title) {
+  $t = ([string]$title).Trim()
+  if (-not $t) { return '' }
+  if ($t.Length -gt 120) { $t = $t.Substring(0, 120) }
+  if ($t -match '[\u4e00-\u9fa5]') { return '' }          # 本来就是中文，不用翻
+  if ($t -notmatch '[A-Za-z]') { return '' }
+  # 文件名那段是被剥掉空格的连写（GlowovertheGreatDivide），先按驼峰拆回词，翻译引擎才认得出
+  $pre = [regex]::Replace($t, '(?<=[a-z])(?=[A-Z])', ' ')
+  $pre = [regex]::Replace($pre, '\s+', ' ').Trim()
+  $zh = ''
+  # 老通道（腾讯 / 有道）在不可用的机器上每条要白等 25 秒（2 次腾讯 12s + 3 次有道）。
+  # 第一次失败就记一笔，本进程后面直接走 MyMemory —— 不然补 8 张图要四分钟。
+  if (-not $global:BwZhOldEnginesDead) {
+    try { $zh = [string](Get-BwZhText $pre '') } catch { $zh = '' }
+    if (-not $zh) { $global:BwZhOldEnginesDead = $true }
+  }
+  if (-not $zh) {
+    # 腾讯/谷歌在本机被挡、有道已要登录 —— 老通道全空时走 MyMemory 兜底（同样带缓存）
+    try {
+      $ck = 'spotmm|' + $pre
+      if ($global:BwZhCache.ContainsKey($ck)) { $zh = [string]$global:BwZhCache[$ck] }
+      else {
+        $zh = Get-BwZhMyMemory $pre
+        if ($zh) { $global:BwZhCache[$ck] = $zh }
+      }
+    } catch { $zh = '' }
+  }
+  if (-not $zh) { return '' }
+  $nm = ''
+  try { $nm = [string](Format-BwZhName $zh) } catch { $nm = '' }
+  if (-not $nm) { return '' }
+  if (([regex]::Matches($nm, '[\u4e00-\u9fa5]')).Count -lt 2) { return '' }
+  if ($nm -match '[A-Za-z]') { return '' }
+  if ($nm.Length -gt 28) { $nm = $nm.Substring(0, 28) }
+  return $nm.Trim(' ', '，', ',', '、', '；', ';', '：', ':')
+}
+# 后台补翻：扫聚焦库 + 「已看过」，给还没有中文名的图补一条映射（只补显示名，不动文件）。
+# 每轮只做几张：翻译接口要塞网络，跑在补货进程里慢慢来，别把补货拖死。
+function Repair-BwSpotZhNames([int]$max = 0) {
+  if ($global:BWDry) { return }
+  if ($max -le 0) { $max = 8 }
+  try { if ((Get-BwDeadlineLeft) -ge 0) { return } } catch {}
+  $c = Get-BwConfig
+  $dirs = @([string]$c.spotlight_save_dir)
+  try { $sf = Get-BwSeenFolder; if ($sf) { $dirs += $sf } } catch {}
+  $m = Get-BwSpotZhTable
+  $done = 0
+  foreach ($d in $dirs) {
+    if ($done -ge $max) { break }
+    if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+    foreach ($f in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) {
+      if ($done -ge $max) { break }
+      try {
+        if (-not (Test-BwImgFile $f.Name)) { continue }
+        $key = Get-BwNameKey $f.Name
+        if (-not $key) { continue }
+        $kl = ([string]$key).ToLower()
+        if ($m.ContainsKey($kl) -and $m[$kl]) { continue }
+        $stem = [IO.Path]::GetFileNameWithoutExtension([string]$f.Name)
+        $parts = $stem -split '_'
+        $titlePart = ''
+        if ($parts.Count -ge 3) { $titlePart = [string]$parts[1] }
+        if ($titlePart -match '[\u4e00-\u9fa5]') {
+          $m[$kl] = $titlePart
+          $done++
+          continue
+        }
+        # 英文标题的先看内嵌元数据里的原始标题：那里保留着空格，翻出来比连写的好
+        $src = ''
+        try { $md = Get-BwFileCredit $f.FullName; if ($md) { $src = [string]$md.title } } catch {}
+        if (-not $src) { $src = $titlePart }
+        if (-not $src) { continue }
+        $zh = ConvertTo-BwSpotZhName $src
+        if ($zh) {
+          $m[$kl] = $zh
+          $done++
+          Log ('聚焦图补中文名: ' + $f.Name + ' -> ' + $zh)
+        }
+      } catch {}
+    }
+  }
+  if ($done -gt 0) { Save-BwSpotZhTable }
+  if ($done -gt 0) { Log ('聚焦图补中文名: 本轮补 ' + $done + ' 张') }
+}
 function Test-SpotlightDup([string]$dir, $it) {
   if (-not (Test-Path -LiteralPath $dir)) { return $false }
   if ($it.slug) {
@@ -10824,7 +10983,20 @@ function Invoke-SpotlightFetch([int]$count, [switch]$SetWall, [switch]$Quiet, [s
       if ($Counter) { Wait-BwFlow 400 $ok ([ref]$frame) } else { Start-Sleep -Milliseconds 400 }
       continue
     }
-    $path = Join-Path $dir (Get-SpotlightName $it)
+    # 【2026-12-21 issue #13】非中文区域返回的是英文标题，直接当文件名，面板只能套 12 个兜底名，
+    # 几百张图撞成一堆「海岸云影」。抓的时候就翻一次：翻得出来用中文名并记进映射表；
+    # 翻不出来就保留英文原名（宁可英文，也别撞名）。
+    $useTitle = [string]$it.title
+    if ($useTitle -and ($useTitle -notmatch '[\u4e00-\u9fa5]')) {
+      $zhNew = ''
+      if ($it.slug) { $zhNew = Get-BwSpotZhByKey ([string]$it.slug) }
+      if (-not $zhNew) {
+        try { $zhNew = ConvertTo-BwSpotZhName $useTitle } catch { $zhNew = '' }
+        if ($zhNew -and $it.slug) { Set-BwSpotZhName ([string]$it.slug) $zhNew }
+      }
+      if ($zhNew) { $useTitle = $zhNew }
+    }
+    $path = Join-Path $dir (Get-SpotlightName ([pscustomobject]@{ title = $useTitle; slug = $it.slug; url = $it.url }))
     $m = @{ date=(Get-Date -Format 'yyyy-MM-dd'); title=$it.title; copyright=$it.copyright; source_type='聚焦'; source_url=$it.url; source_link='' }
     if (Save-BwFile @($it.url) $path $m) {
       $ok++
@@ -16733,7 +16905,62 @@ function Get-BwPanelIndex {
     if ($i -lt $counts.Count) { $counts[$i] = $n }
     $i++
   }
-  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4]; Wallhaven = [int]$counts[5] }
+  # 【2026-12-21 issue #12 用户「收藏/最近换过的图进入『已看过』后, 面板收藏显示为空」】
+  # 收藏(favorites)记文件名、「最近换过」(history)记图片编号, 图被库上限淘汰进「已看过」后,
+  # 上面那趟只扫活动目录, 两边都查不到 -> Resolve 返回空 -> 输出循环 continue 丢掉条目:
+  # 面板就出现「favCount=3 但列表空」。这里给每个库**再单扫一遍它的「已看过」**(库同级 + 库内两种布局),
+  # 只作为"活动库找不到时的第二落点", 不参与 counts —— 库容量/剩余张数这些数必须还是活动库的。
+  $sname = @{}
+  $skey = @{}
+  $seenDirs = @{}
+  $i = 0
+  foreach ($d in $dirs) {
+    $tag2 = 'bing'
+    if ($i -lt $srcTag.Count) { $tag2 = [string]$srcTag[$i] }
+    $i++
+    if (-not $d) { continue }
+    $cands = @()
+    try {
+      $par = Split-Path $d -Parent
+      if ($par) { $cands += (Join-Path $par '已看过') }
+      $cands += (Join-Path $d '已看过')
+    } catch {}
+    foreach ($sd in $cands) {
+      if (-not $sd) { continue }
+      $sdk = ([string]$sd).ToLower()
+      if ($seenDirs.ContainsKey($sdk)) { continue }
+      $seenDirs[$sdk] = $true
+      try {
+        foreach ($f in @(Get-ChildItem -LiteralPath $sd -File -ErrorAction SilentlyContinue |
+                         Where-Object { Test-BwImgFile $_.Name })) {
+          $fn = ([string]$f.Name).ToLower()
+          if (-not $sname.ContainsKey($fn)) { $sname[$fn] = [string]$f.FullName }
+          $fk = ([string]$f.FullName).ToLower()
+          if (-not $smap.ContainsKey($fk)) {
+            # 「已看过」是必应/聚焦共用的一个文件夹，光看目录分不出这张属于哪个库。
+            # 程序下载时都会把 source_type 写进图里（聚焦/必应），读它最准；
+            # 读不到（用户自己放进去的图）才退回当前库的标签。
+            $tagS = $tag2
+            try {
+              $md = Get-BwFileCredit ([string]$f.FullName)
+              if ($md) {
+                $stype = [string]$md.source_type
+                if ($stype -match '聚焦') { $tagS = 'spotlight' }
+                elseif ($stype -match '必应') { $tagS = 'bing' }
+              }
+            } catch {}
+            $smap[$fk] = $tagS
+          }
+          $nk = Get-BwNameKey ([string]$f.Name)
+          if ($nk) {
+            $nk = $nk.ToLower()
+            if (-not $skey.ContainsKey($nk)) { $skey[$nk] = [string]$f.FullName }
+          }
+        }
+      } catch {}
+    }
+  }
+  $idx = @{ Map = $map; KeyMap = $kmap; Src = $smap; Bing = [int]$counts[0]; Spotlight = [int]$counts[1]; Local = [int]$counts[2]; Commons = [int]$counts[3]; Picsum = [int]$counts[4]; Wallhaven = [int]$counts[5]; SeenName = $sname; SeenKey = $skey }
   $global:BwPanelIdxCache = $idx
   $global:BwPanelIdxAt = [DateTime]::UtcNow
   return $idx
@@ -16742,13 +16969,18 @@ function Get-BwPanelIndex {
 function Resolve-BwPanelName($idx, [string]$name) {
   if (-not ($idx -and $name)) { return '' }
   $map = $idx['Map']
+  $seen = $idx['SeenName']
   if (-not $map) { return '' }
   $k = ([string]$name).ToLower()
   if ($map.ContainsKey($k)) { return [string]$map[$k] }
+  # 活动库里没有就退到「已看过」(issue #12): 收藏/当前壁纸的文件常常已经被库上限淘汰过去了,
+  # 图上还在、文件也在, 不认这条第二落点就显示成"收藏为空"。
+  if ($seen -and $seen.ContainsKey($k)) { return [string]$seen[$k] }
   if (-not [System.IO.Path]::HasExtension($name)) {
     foreach ($e in @('.jpg', '.jpeg', '.png', '.webp', '.bmp')) {
       $k2 = $k + $e
       if ($map.ContainsKey($k2)) { return [string]$map[$k2] }
+      if ($seen -and $seen.ContainsKey($k2)) { return [string]$seen[$k2] }
     }
   }
   return ''
@@ -16757,9 +16989,12 @@ function Resolve-BwPanelName($idx, [string]$name) {
 function Resolve-BwPanelKey($idx, [string]$key) {
   if (-not ($idx -and $key)) { return '' }
   $m = $idx['KeyMap']
+  $ms = $idx['SeenKey']
   if (-not $m) { return '' }
   $k = ([string]$key).ToLower()
   if ($m.ContainsKey($k)) { return [string]$m[$k] }
+  # 同上: 编号同样可能在「已看过」里(issue #12 的「最近换过」半边)
+  if ($ms -and $ms.ContainsKey($k)) { return [string]$ms[$k] }
   return ''
 }
 
@@ -16853,6 +17088,9 @@ function Get-BwPanelState {
     $histOut += [PSCustomObject]@{ name = $nm; path = $p; at = $at; src = $src; display = '' }
     if (($src -eq 'commons') -or ($src -eq 'picsum') -or ($src -eq 'wallhaven')) {
       try { $histOut[-1].display = Get-BwDisplayMeta $p } catch {}
+    } elseif ($src -eq 'spotlight' -or $src -eq 'bing') {
+      # issue #13: 英文标题的聚焦图用补翻出来的中文名显示（查不到就留空，前端如实显示英文原名）
+      try { $histOut[-1].display = Get-BwSpotZhByKey (Get-BwNameKey $p) } catch {}
     }
     $n++
   }
@@ -16868,6 +17106,7 @@ function Get-BwPanelState {
       $fsm = $idx['Src']
       if ($fsm -and $p) { $fsrc = [string]$fsm[[string]$p.ToLower()] }
       if (($fsrc -eq 'commons') -or ($fsrc -eq 'picsum') -or ($fsrc -eq 'wallhaven')) { $favD = Get-BwDisplayMeta $p }
+      elseif ($fsrc -eq 'spotlight' -or $fsrc -eq 'bing') { $favD = Get-BwSpotZhByKey (Get-BwNameKey $p) }
     } catch {}
     $favOut += [PSCustomObject]@{ name = [string]$x; path = $p; display = $favD }
     $n++
@@ -17072,6 +17311,10 @@ function Get-BwPanelState {
   # 当前壁纸的中文显示名: 与图库/出处/最近换过同一个读法(只认 caption_version=2)。
   $lastDisplay = ''
   try { if ($lastWall -and $isRichSrc) { $lastDisplay = Get-BwDisplayMeta $lastWall } } catch {}
+  # issue #13: 聚焦/必应的当前壁纸同样走补翻表（否则大标题那行还是兜底名或英文）
+  if (-not $lastDisplay -and $lastWall) {
+    try { $lastDisplay = Get-BwSpotZhByKey (Get-BwNameKey $lastWall) } catch {}
+  }
 
   # 2026-11-16 用户「该有的图片信息一样不能少」: 当前这张的真实像素尺寸也回给面板
   # (以前只显示"显示器 2560x1440", 图片自己是多大的根本看不到)。

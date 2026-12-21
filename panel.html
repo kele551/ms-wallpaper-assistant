@@ -1061,9 +1061,25 @@ function displayName(it){
   var cn = (String(t).match(/[\u4e00-\u9fa5·0-9]+/g) || []).join("");
   var cnZh = (String(t).match(/[\u4e00-\u9fa5]/g) || []).length;
   if (cnZh >= 2 && cn.length >= 2) return cn;
+  /* 2026-12-21 issue #13 用户「英文标题的聚焦图没有中文名，面板大量重名（一堆『海岸云影』）」：
+     以前名字不够中文就按文件名 hash 从 12 个固定兜底名里挑一个 —— 几百张图分 12 个名字，
+     必然撞成一堆同名，而且这个名字跟图本身毫无关系，等于骗人。
+     现在：有英文标题就**如实显示英文标题**（每张文件名不同，天然不重名，悬停看到的也是它）；
+     标题实在拿不到（只有一个字/纯数字/空）才用兜底名，并拼上文件编号后 3 位，保证不重名。 */
+  var en = String(t || "").trim();
+  if (en.length >= 3 && /[A-Za-z]/.test(en)) {
+    var pretty = en.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/_/g, " ").trim();
+    return pretty.length > 34 ? (pretty.slice(0, 33) + "…") : pretty;
+  }
   var h = 0;
   for (var i = 0; i < raw.length; i++){ h = (h * 31 + raw.charCodeAt(i)) >>> 0; }
-  return CN_FALLBACK[h % CN_FALLBACK.length];
+  var tag = "";
+  try {
+    var slug = (parseName(baseName(raw)) || {}).key || "";
+    tag = String(slug || baseName(raw).replace(/\.[^.]+$/, "")).slice(-3);
+  } catch (e) { tag = ""; }
+  var fb = CN_FALLBACK[h % CN_FALLBACK.length];
+  return tag ? (fb + " · " + tag) : (fb + " · " + (h % 997));
 }
 function baseName(p){
   if (!p) return "";
