@@ -1,10 +1,10 @@
 {
-  "version": "2.5.11",
-  "min_launcher": "2.5.9",
-  "notes": "面板端口与令牌固定沿用：旧标签页不再变成「没连上本机服务」，服务闲置退出后重开还是同一个地址；闲置退出从 5 分钟放宽到 30 分钟",
+  "version": "2.5.12",
+  "min_launcher": "2.5.12",
+  "notes": "关控制面板窗口不再崩：以前关窗口会走 WebView2 拆卸、抛 Windows fatal 0x8001010d，进程直接死、面板服务被连坐杀掉、panel.serve.json 留残迹；现在关窗口只让面板服务自己收摊、后台守护照旧换图，进程干净退出。主程序升到 2.5.12 后自动替换，无需手动换 exe。",
   "scripts": {
     "core.ps1": {
-      "sha256": "B6CF611B2AF58506D39E4F5ED7435EC4695C486F6DBBA39E7E3EB4D64E5DC505",
+      "sha256": "AE18C941E79FC3AF051A7E13653B098705BCB03A8C00F958DC49086D6CA2045B",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {
@@ -17,8 +17,8 @@
     }
   },
   "launcher": {
-    "sha256": "F55DFA40DEC0356ADA75107EE29A5C2F8445CD4805F18B18A7A4CC3307F6C297",
-    "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/download/v2.5.9/MSWallpaperAssistant-v2.5.9.exe",
-    "size": 14945712
+    "sha256": "3D39B8819B519EC2AB638755E4F9D018141CF2A41225097FC3DF95512E1C2B25",
+    "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/download/v2.5.12/MSWallpaperAssistant-v2.5.12.exe",
+    "size": 14974281
   }
 }

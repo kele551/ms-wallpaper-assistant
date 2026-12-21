@@ -16354,6 +16354,12 @@ function Start-BwPanelServer {
   $last = Get-Date
   $running = $true
 
+  # 2026-12-21: 关窗口时由 launcher(panel_gui) 写 panel.stop, 这里看到就干净收摊:
+  # 只停面板服务、由 finally 删掉自己那份 serve.json, 后台守护照旧到点换图, 不连坐。
+  # 起服务前先把上次残留的信号清掉 —— 否则"刚起来就看到旧信号", 一次都服务不了。
+  $stopFile = Join-Path $global:BWRoot 'panel.stop'
+  try { if (Test-Path -LiteralPath $stopFile) { Remove-Item -LiteralPath $stopFile -Force } } catch {}
+
   if (-not $NoBrowser) {
     if (-not (Open-BwBrowser $url)) {
       Log ('面板: 打不开浏览器(关联/直启/cmd 都失败) -> ' + $url) 'WARN'
@@ -16367,6 +16373,11 @@ function Start-BwPanelServer {
         # 2026-10-24: 原来是 120ms —— 每个请求都可能白等一个睡眠周期（面板所有请求都慢 100ms+）。
         # 改成 15ms：空转成本可以忽略，但页面/状态请求明显更快。
         Start-Sleep -Milliseconds 15
+        if (Test-Path -LiteralPath $stopFile) {
+          try { Remove-Item -LiteralPath $stopFile -Force } catch {}
+          Log '面板: 收到关闭信号, 面板服务退出(后台守护照旧换图)'
+          break
+        }
         if (($IdleMinutes -gt 0) -and (((Get-Date) - $last).TotalMinutes -ge $IdleMinutes)) {
           Log '面板: 闲置太久, 自动退出'
           break

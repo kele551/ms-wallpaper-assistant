@@ -31,6 +31,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 
 PANEL_TITLE = '桌面壁纸 · 控制面板'
@@ -115,7 +116,7 @@ def _apply_zoom(window, factor, note, d, once):
                 except Exception:
                     pass
 
-        form.Invoke(Action(_set))
+        form.BeginInvoke(Action(_set))
         return True
     except Exception as e:
         if not once[0]:
@@ -191,6 +192,40 @@ def _wait_url(d, proc):
     return None
 
 
+def _write_stop(d, note):
+    """关窗口 = 只停面板服务, 不动后台守护。
+
+    2026-12-21 之前的做法是让 pywebview 自己收窗口: 它会去拆 WebView2,
+    而那段拆卸在 UI 线程的输入同步里发 COM 调用, 抛 Windows fatal 0x8001010d
+    (见数据目录 崩溃转储.txt), 进程直接死 -> panel.serve.json 留残迹、
+    面板服务被连带杀掉。现在改成写一个信号文件, 由 core.ps1 的服务循环
+    自己收摊(自己删 serve.json、放掉端口), 然后本进程 os._exit 走人。
+    """
+    try:
+        with open(os.path.join(d, 'panel.stop'), 'w', encoding='utf-8') as f:
+            f.write('stop')
+        note(d, 'GUI: 窗口已关闭 -> 已通知面板服务收工(后台守护继续按节拍换图)')
+        return True
+    except Exception as e:
+        note(d, 'GUI: 关闭信号没写上(%s)，面板服务会按闲置退出' % type(e).__name__)
+        return False
+
+
+def _shutdown(d, note, state, why):
+    """让面板服务收工并等它把端口放掉(最多 2 秒)。幂等, 重复调用无副作用。"""
+    if state.get('shut'):
+        return
+    state['shut'] = True
+    state['why'] = why
+    _write_stop(d, note)
+    rec = _serve_record(d)
+    if not rec:
+        return
+    deadline = time.time() + 2.0
+    while time.time() < deadline and _port_open(rec[0]):
+        time.sleep(0.05)
+
+
 def _webview2_runtime():
     """本机是否装了 WebView2 运行时。
 
@@ -244,7 +279,7 @@ def run(d, fallback, note, clean_env, ps_exe, flags):
 
     t0 = time.time()
     once = [False]                     # 缩放只在日志里记一次
-    state = {'navigated': False, 'page_logged': False}
+    state = {'navigated': False, 'page_logged': False, 'shut': False, 'fallback': False}
     icon = os.path.join(d, '壁纸助手.ico')
     storage = os.path.join(d, 'webview2')   # 缓存留在数据目录，删数据目录 = 彻底卸载
 
@@ -274,6 +309,27 @@ def run(d, fallback, note, clean_env, ps_exe, flags):
         win.events.before_show += lambda *_: on_before_show()
         win.events.loaded += lambda *_: on_loaded()
 
+        def on_closing():
+            """关窗口的唯一出口。
+
+            绝不返回让 pywebview 继续拆 WebView2: 那条路径会抛
+            Windows fatal 0x8001010d(COM 在输入同步中被拒), 进程直接死,
+            serve.json 留残迹。这里先让面板服务收摊, 再 os._exit 直接退进程,
+            绕开拆卸; 万一 os._exit 没生效, 返回 False 取消这次关闭, 也不进拆卸。
+            """
+            if state.get('fallback'):
+                return True             # 走浏览器回退时, 让窗口正常关掉
+            _shutdown(d, note, state, '窗口已关闭')
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
+            return False                # 理论上到不了这里
+
+        win.events.closing += lambda *_: on_closing()
+
         def boot():
             # webview.start 把这个函数放到窗口启动后的独立线程：PowerShell 服务
             # 与 WebView2 冷启动并行，不再串行相加。
@@ -286,6 +342,7 @@ def run(d, fallback, note, clean_env, ps_exe, flags):
             if not url:
                 note(d, 'GUI: 本地服务 %d 秒内没就绪，改用浏览器打开'
                      % int(_READY_TIMEOUT))
+                state['fallback'] = True   # 别让 closing 事件把我们 os._exit 掉
                 try:
                     win.destroy()
                 except Exception:
@@ -302,6 +359,7 @@ def run(d, fallback, note, clean_env, ps_exe, flags):
             icon=icon if os.path.isfile(icon) else None,
             private_mode=False,
             storage_path=storage)
+        _shutdown(d, note, state, '窗口已关闭')
         return 0
     except Exception as e:
         note(d, 'GUI: 原生窗口起不来(%s)，改用浏览器打开' % e)
