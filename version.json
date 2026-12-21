@@ -2,7 +2,7 @@
   "version": "2.5.12",
   "min_launcher": "2.5.9",
   "launcher_version": "2.5.12",
-  "notes": "关控制面板窗口不再崩：以前关窗口会走 WebView2 拆卸、抛 Windows fatal 0x8001010d，进程直接死、面板服务被连坐杀掉、panel.serve.json 留残迹；现在关窗口只让面板服务自己收摊、后台守护照旧换图，进程干净退出。主程序升到 2.5.12 后自动替换，无需手动换 exe。另修复「一直提示升级却一直升不上去」：GitHub 资产直连在国内会被重置（实测 19.5 秒 0 字节），现在 GitHub 系下载先走系统代理再回落直连（实测 3.1 秒下完 14.9MB、sha256 一致）；并且改成先升脚本、再升主程序，脚本已最新但主程序落后时也会抬手把主程序覆盖掉。再修「老版本用户永远拿不到修复」：min_launcher 固定留 2.5.9 不再挡老脚本，改由新增的 launcher_version 表达主程序目标版本，老脚本不认识该字段就不挡路（先装脚本），新脚本认识它（装完顺手覆盖主程序）。",
+  "notes": "关控制面板窗口不再崩：以前关窗口会走 WebView2 拆卸、抛 Windows fatal 0x8001010d，进程直接死、面板服务被连坐杀掉、panel.serve.json 留残迹；现在关窗口只让面板服务自己收摊、后台守护照旧换图，进程干净退出。主程序升到 2.5.12 后自动替换，无需手动换 exe。另修复「一直提示升级却一直升不上去」：GitHub 资产直连在国内会被重置（实测 19.5 秒 0 字节），现在 GitHub 系下载先走系统代理再回落直连（实测 3.1 秒下完 14.9MB、sha256 一致）；并且改成先升脚本、再升主程序，脚本已最新但主程序落后时也会抬手把主程序覆盖掉。再修「老版本用户永远拿不到修复」：min_launcher 固定留 2.5.9 不再挡老脚本，改由新增的 launcher_version 表达主程序目标版本，老脚本不认识该字段就不挡路（先装脚本），新脚本认识它（装完顺手覆盖主程序）。主程序包改由国内 CDN 直发（GitHub release 直连在国内会被重置、慢网只有 30KB/s 左右，15MB 根本下不完）：同一份包、同一个 sha256，实测无代理 4.5 秒下完、校验一致；GitHub release 里的同名资产仍然保留。",
   "scripts": {
     "core.ps1": {
       "sha256": "4412690AD87813BE2AF9355867073909D6E86927EAAE0C85DAFC70C1822FFFDA",
@@ -19,7 +19,7 @@
   },
   "launcher": {
     "sha256": "3D39B8819B519EC2AB638755E4F9D018141CF2A41225097FC3DF95512E1C2B25",
-    "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/download/v2.5.12/MSWallpaperAssistant-v2.5.12.exe",
+    "url": "https://aka.doubaocdn.com/s/6IuG9Mgw0Q",
     "size": 14974281
   }
 }
