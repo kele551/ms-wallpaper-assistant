@@ -1,10 +1,10 @@
 {
-  "version": "2.5.9",
+  "version": "2.5.10",
   "min_launcher": "2.5.9",
-  "notes": "",
+  "notes": "修复收藏/最近换过的图被移进「已看过」后面板收藏为空；英文标题的聚焦图补中文名，不再大量重名",
   "scripts": {
     "core.ps1": {
-      "sha256": "072958A33CFEFB25C4490C9C4E3DD49EB6CDED0F579AAEDD51D9583966512189",
+      "sha256": "EAFB6A1134DBE9AB05417E5C4D81295F948A32D94304470A8E311F49186035FD",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {
