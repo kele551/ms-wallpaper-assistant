@@ -1410,40 +1410,45 @@ function Get-BwBytes([string]$url, [int]$timeoutSec = 20, [int]$capPerTryMs = 0)
   # 失败立刻重来。时间花在多试几次上, 而不是干等一次。下载图片/升级包仍走原逻辑(不传这个参数)。
   $budget = $toMs
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  for ($try = 1; $try -le $maxTry; $try++) {
-    $attemptMs = $toMs
-    if ($capPerTryMs -gt 0) {
-      $remain = $budget - [int]$sw.ElapsedMilliseconds
-      if ($remain -le 1200) { break }
-      $attemptMs = [Math]::Min($capPerTryMs, $remain)
-    }
-    try {
-      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-      $req = [System.Net.HttpWebRequest]::Create($url)
-      $req.UserAgent = 'MSWallpaperAssistant/2.4.3 (https://github.com/kele551/ms-wallpaper-assistant)'
-      # 2026-12-18 Wallhaven 图源: wallhaven.cc 直连超时(curl 返回 000), 必须经 v2rayN 的
-      # 系统代理(127.0.0.1:10828, 规则分流)才能 200。只对这一个域名放行系统代理;
-      # 维基/必应/聚焦在国内直连就通, 仍走 $null 直连, 不多绕一跳。
-      # 实测(PS 5.1): GetSystemWebProxy() 给的对象握手会挂("unexpected error occurred on a send"),
-      # 显式 New-Object WebProxy('http://127.0.0.1:10828') 才 200 —— 必须走后者。
-      if ($url -match '(?i)^https?://([a-z0-9-]+\.)*wallhaven\.(cc|net)(/|$)') {
-        $req.Proxy = Get-BwSystemProxyObj
-      } else {
-        $req.Proxy = $null
+  # 2026-12-21 用户「一直提示升级、外壳还是老版本，一晚也升不上去」真机复现的根因:
+  # GitHub 的 release 资产直连被重置(实测 19.5 秒 0 字节, curl code=000),
+  # 而同一台机器走 v2rayN 系统代理 2 秒就把 14.9MB 下完。原来除了 wallhaven 一律
+  # $null 直连 -> 主程序永远下不下来, 只会在日志里留个"下载没成功", 下次再试还是直连。
+  # 现在: GitHub 系域名先走系统代理, 代理不通再回落直连; 其它域名仍直连(不多绕一跳)。
+  $isGH = $url -match '(?i)^https?://([a-z0-9-]+\.)*(github\.com|githubusercontent\.com|githubassets\.com)(/|$)'
+  $isWH = $url -match '(?i)^https?://([a-z0-9-]+\.)*wallhaven\.(cc|net)(/|$)'
+  $proxyPlan = @()
+  if ($isGH -or $isWH) { $proxyPlan += 'sys' }
+  if ($isGH -or (-not $isWH)) { $proxyPlan += 'direct' }
+  foreach ($px in $proxyPlan) {
+    for ($try = 1; $try -le $maxTry; $try++) {
+      $attemptMs = $toMs
+      if ($capPerTryMs -gt 0) {
+        $remain = $budget - [int]$sw.ElapsedMilliseconds
+        if ($remain -le 1200) { return $null }
+        $attemptMs = [Math]::Min($capPerTryMs, $remain)
       }
-      $req.Timeout = $attemptMs
-      $req.ReadWriteTimeout = $attemptMs
-      $resp = $req.GetResponse()
       try {
-        $stm = $resp.GetResponseStream()
-        $ms = New-Object System.IO.MemoryStream
-        $stm.CopyTo($ms)
-        try { $stm.Dispose() } catch {}
-        return $ms.ToArray()
-      } finally { try { $resp.Close() } catch {} }
-    } catch {
-      if ($try -ge $maxTry) { return $null }
-      if ($capPerTryMs -gt 0) { Start-Sleep -Milliseconds 250 } else { Start-Sleep -Seconds 2 }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $req = [System.Net.HttpWebRequest]::Create($url)
+        $req.UserAgent = 'MSWallpaperAssistant/2.4.3 (https://github.com/kele551/ms-wallpaper-assistant)'
+        # 实测(PS 5.1): GetSystemWebProxy() 给的对象握手会挂("unexpected error occurred on a send"),
+        # 显式 New-Object WebProxy('http://127.0.0.1:10828') 才 200 —— 必须走 Get-BwSystemProxyObj。
+        if ($px -eq 'sys') { $req.Proxy = Get-BwSystemProxyObj } else { $req.Proxy = $null }
+        $req.Timeout = $attemptMs
+        $req.ReadWriteTimeout = $attemptMs
+        $resp = $req.GetResponse()
+        try {
+          $stm = $resp.GetResponseStream()
+          $ms = New-Object System.IO.MemoryStream
+          $stm.CopyTo($ms)
+          try { $stm.Dispose() } catch {}
+          return $ms.ToArray()
+        } finally { try { $resp.Close() } catch {} }
+      } catch {
+        if ($try -ge $maxTry) { break }
+        if ($capPerTryMs -gt 0) { Start-Sleep -Milliseconds 250 } else { Start-Sleep -Seconds 2 }
+      }
     }
   }
   return $null
@@ -1930,25 +1935,29 @@ function Invoke-BwScriptUpdate {
     if (-not $Quiet) { Write-Host '  连不上升级源(或还没发布升级信息), 稍后再试。' -ForegroundColor Yellow }
     return $false
   }  $local = Get-BwLocalScriptVer
-  # 2026-10-05 修: 版本横幅要放在"是否真的需要升级"判断**之后**。
-  # 本机脚本比升级源新时(例如刚热更过、而线上还没发新版), 原来会画出
-  # `v2.0.8 ====> v2.0.7` 这种"从新指向旧"的箭头, 看着像要降级 —— 用户已经看到过。
-  # 现在: 不需要升级就不画迁移箭头, 只说明本机与升级源各是什么版本。
-  if ((Compare-BwVer ([string]$info.version) $local) -le 0) {
-    if ($Animated) { Write-Host ('  本机脚本 v' + $local + '  ·  升级源 v' + [string]$info.version + '  —— 无需升级') -ForegroundColor DarkGray }
-    Log ('升级检查: 已是最新 (本机脚本 ' + $local + ', 升级源 ' + $info.version + ')')
-    if (-not $Quiet) { Write-Host ('  已是最新版 v' + $local) -ForegroundColor Green }
-    return $false
-  }
-  if ($Animated) { Show-BwUpGradeHead $local ([string]$info.version) }
+  # 先算清"这次要升什么"：脚本要不要升、主程序要不要升。
+  # 2026-12-21 真机事故: 原来的顺序是**先查主程序**(min_launcher)再升脚本, 而"下载主程序"
+  # 那一步在老脚本里是直连 GitHub(必挂), 于是流程永远卡死在主程序这一关 —— 带修复的新脚本
+  # 一次都没机会落地, 用户看到的就是"一直提示升级, 外壳一直是老版本"。
+  # 现在: 脚本先升(走 raw, 直连就通), 装完再接着升主程序; 脚本已最新但主程序落后时也照样升。
   $lau = Get-BwLauncherVer
   $minL = ''
   try { if ($info.PSObject.Properties['min_launcher']) { $minL = [string]$info.min_launcher } } catch {}
-  if ($minL -and $lau -and ((Compare-BwVer $minL $lau) -gt 0)) {
-    # 这一版脚本要求更高的主程序 -> 直接走"自动覆盖主程序"(用户要求自动升级, 自动覆盖)
-    Log ('升级: v' + $info.version + ' 需要主程序 v' + $minL + ' 以上 (本机 v' + $lau + '), 转去自动覆盖主程序')
+  $needLau = [bool]($minL -and $lau -and ((Compare-BwVer $minL $lau) -gt 0))
+  if ((Compare-BwVer ([string]$info.version) $local) -le 0) {
+    # 2026-10-05 修: 版本横幅要放在"是否真的需要升级"判断**之后**。
+    # 本机脚本比升级源新时(例如刚热更过、而线上还没发新版), 原来会画出
+    # `v2.0.8 ====> v2.0.7` 这种"从新指向旧"的箭头, 看着像要降级 —— 用户已经看到过。
+    # 现在: 不需要升级就不画迁移箭头, 只说明本机与升级源各是什么版本。
+    if ($Animated) { Write-Host ('  本机脚本 v' + $local + '  ·  升级源 v' + [string]$info.version + '  —— 脚本无需升级') -ForegroundColor DarkGray }
+    Log ('升级检查: 脚本已是最新 (本机脚本 ' + $local + ', 升级源 ' + $info.version + ')')
+    if (-not $Quiet) { Write-Host ('  脚本已是最新版 v' + $local) -ForegroundColor Green }
+    if (-not $needLau) { return $false }
+    Log ('升级: 脚本已最新(v' + $local + '), 但要求主程序 v' + $minL + ' 以上 (本机 v' + $lau + '), 转去自动覆盖主程序')
+    if (-not $Quiet) { Write-Host ('  脚本已最新, 主程序要从 v' + $lau + ' 升到 v' + $minL) -ForegroundColor Yellow }
     return (Invoke-BwLauncherUpdate -Quiet:$Quiet -Info $info -Animated:$Animated -ReopenMenu:$ReopenMenu)
   }
+  if ($Animated) { Show-BwUpGradeHead $local ([string]$info.version) }
   # 下载 -> 校验 -> 落地
   $plan = @()
 if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' + [string]$info.version) }
@@ -2035,8 +2044,15 @@ if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' +
   try { [System.IO.File]::WriteAllText((Join-Path $global:BWRoot '.version'),  [string]$info.version, (New-Object System.Text.UTF8Encoding($false))) } catch {}
   try { [System.IO.File]::WriteAllText((Join-Path $global:BWRoot '.upgraded'), [string]$info.version, (New-Object System.Text.UTF8Encoding($false))) } catch {}
   if ($Animated) { Show-BwUpGradeStep 3 3 '校验与安装' $true 'sha256 全部通过'; Show-BwUpGradeDone $true ([string]$info.version) '下一次运行生效' }
-  Log ('升级完成: 脚本 -> v' + $info.version + ' (下次运行生效; 主程序仍是 v' + $lau + ')')
-  if (-not $Quiet) { Write-Host ('  已升级到 v' + $info.version + ', 下次启动生效。') -ForegroundColor Green }
+  Log ('升级完成: 脚本 -> v' + $info.version + ' (已就位; 主程序仍是 v' + $lau + ')')
+  if (-not $Quiet) { Write-Host ('  脚本已升到 v' + $info.version) -ForegroundColor Green }
+  # 2026-12-21: 脚本刚落地, 同一次里接着把主程序也补上(新脚本的下载已经会走系统代理)。
+  # 原来这里直接 return, 主程序那一关永远等"下一次运行", 而下次运行又先撞 min_launcher,
+  # 于是能升脚本、永远升不了主程序。
+  if ($needLau) {
+    Log ('升级: 脚本已更新到 v' + $info.version + ', 继续把主程序升到 v' + $minL + ' 以上 (本机 v' + $lau + ')')
+    return (Invoke-BwLauncherUpdate -Quiet:$Quiet -Info $info -Animated:$Animated -ReopenMenu:$ReopenMenu)
+  }
   return $true
 }
 # ---- 自动轮换进度 (state.json): 每次运行是独立进程, 靠这个文件把节奏串起来 ----
