@@ -97,7 +97,9 @@ if ($gui -or -not $noBrowser) {
   if ($reused) { exit 0 }
 }
 try {
-  [void](Start-BwPanelServer -IdleMinutes 5 -NoBrowser:$noBrowser)
+  # 2026-12-21: 闲置 5 分钟就退太急（关掉标签页去干点别的、回来就没了）。改成 30 分钟；
+  # 端口与令牌由 core.ps1 的 panel.sticky.json 固定沿用，退出再起来还是同一个地址。
+  [void](Start-BwPanelServer -IdleMinutes 30 -NoBrowser:$noBrowser)
   exit 0
 } catch {
   Log ('控制台起不来: ' + $_.Exception.Message) 'ERROR'

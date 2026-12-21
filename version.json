@@ -1,14 +1,14 @@
 {
-  "version": "2.5.10",
+  "version": "2.5.11",
   "min_launcher": "2.5.9",
-  "notes": "修复收藏/最近换过的图被移进「已看过」后面板收藏为空；英文标题的聚焦图补中文名，不再大量重名",
+  "notes": "面板端口与令牌固定沿用：旧标签页不再变成「没连上本机服务」，服务闲置退出后重开还是同一个地址；闲置退出从 5 分钟放宽到 30 分钟",
   "scripts": {
     "core.ps1": {
-      "sha256": "771EC6594433B7AD41DB5D520FF91D24B79DF1B12DE99B97B2DF6DC66A1157D6",
+      "sha256": "B6CF611B2AF58506D39E4F5ED7435EC4695C486F6DBBA39E7E3EB4D64E5DC505",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {
-      "sha256": "1E71D9D808AF7F68BFE0AC2FD35FE402B66AB9C9BE221299DCE3DD14F8E9CE9A",
+      "sha256": "AC67DDF6F1197E2FA8C10709867854E3AE270D56F38489D62B3B5E7F20F46153",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/menu.ps1"
     },
     "错误上报.py": {

@@ -12175,8 +12175,8 @@ $global:BwPanelHtml = @'
 
   /* 2026-10-25（用户截图：控制台整页都是「—」）：连不上本机服务时，唯一的提示是顶栏
      那颗小胶囊，一滚动就没影了，剩下满屏"读不到值"看着像程序坏了。真实原因是控制台
-     每从快捷图标打开一次就换一个随机端口、服务闲置约 30 分钟自动退出 —— 旧标签页永远
-     连不回去。所以在内容区顶部（三个视图都看得见）钉一条说明，把话说清楚。 */
+     服务闲置约 30 分钟自动退出（2026-12-21 起端口与令牌固定沿用，旧标签页能自己连回来）。
+     所以在内容区顶部（三个视图都看得见）钉一条说明，把话说清楚。 */
   .offnote{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start;
            background:var(--danger-soft);border:1px solid var(--danger);border-radius:var(--r-card);
            padding:var(--sp-4);margin-bottom:var(--sp-4)}
@@ -12572,10 +12572,10 @@ $global:BwPanelHtml = @'
     <!-- 连不上本机服务时才会显示（默认 hidden），三个视图都在它下面，见 .offnote 注释 -->
     <div class="offnote" id="offNote" hidden>
       <b>这一页没连上本机服务，所以下面全是「—」</b>
-      <span>不是壁纸出了故障：控制台每从「桌面壁纸」图标打开一次就换一个随机端口，服务闲置约 30 分钟也会自动退出，
-        旧标签页从此连不回去。重新双击一次「桌面壁纸」（桌面上的图标、任务栏上钉着的那个、或者那个 exe，
-        哪个顺手用哪个），就会开出一页新的控制台。</span>
-      <span>服务还活着的时候点「重试」也能连回来。<i id="offWhy" class="muted xs"></i></span>
+      <span>不是壁纸出了故障：控制台本地服务闲置约 30 分钟后会退出，但端口和令牌不会再变。
+        重新双击一次「桌面壁纸」（桌面上的图标、任务栏上钉着的那个、或者那个 exe，哪个顺手用哪个），
+        服务会在<strong>同一个地址</strong>起来，这一页点「重试」或切回前台就能自己连回来。</span>
+      <span>点「重试」或把这一页切回前台，都会自己重连。<i id="offWhy" class="muted xs"></i></span>
       <button class="btn sm" id="offRetry">重试</button>
     </div>
     <!-- ============ 1. 当前 ============ -->
@@ -16244,6 +16244,36 @@ function Test-BwPortFree([int]$p) {
     $l.Start(); $l.Stop(); return $true
   } catch { return $false }
 }
+
+# 2026-12-21 用户「控制台一打开就是整页「—」，说没连上本机服务」：
+#   以前端口是每次现抢的随机口，服务闲置退出时又把 panel.serve.json 删掉，下次打开必然
+#   换一个新端口 + 新令牌 —— 已经开着的标签页是另一个 origin、拿着旧令牌，永远连不回去，
+#   主题/配色那些存在 localStorage 里的东西也一起丢（换端口 = 换 origin）。
+#   现在把「上次真正用过的端口 + 令牌」单独记进 panel.sticky.json，**这个文件谁也不删**：
+#   服务重启时优先沿用同一个端口和同一个令牌，旧标签页切回前台自己就重连上了，
+#   地址也永远不变。端口被别的程序占了 / 落在浏览器禁行表里才退回现抢一个。
+function Get-BwPanelSticky {
+  $o = [ordered]@{ port = 0; token = '' }
+  try {
+    $f = Join-Path $global:BWRoot 'panel.sticky.json'
+    if (Test-Path -LiteralPath $f) {
+      $j = Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+      if ($null -ne $j) {
+        if ($j.PSObject.Properties['port']) { try { $o.port = [int]$j.port } catch {} }
+        if ($j.PSObject.Properties['token']) { $o.token = [string]$j.token }
+      }
+    }
+  } catch {}
+  return $o
+}
+
+function Set-BwPanelSticky([int]$p, [string]$tk) {
+  try {
+    $f = Join-Path $global:BWRoot 'panel.sticky.json'
+    $rec = [ordered]@{ port = $p; token = $tk; since = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') }
+    [System.IO.File]::WriteAllText($f, ($rec | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+  } catch {}
+}
 function Get-BwReportStatus {
   # 2026-12-01: 读 Python 启动器写进数据目录的 错误上报状态.json（只读）。
   # 只给 /api/diag 与 /api/report/test 用；文件不在就回"未初始化"。
@@ -16275,9 +16305,13 @@ function Start-BwPanelServer {
     if (Test-Path -LiteralPath $pf) { $prevServe = [IO.File]::ReadAllText($pf) | ConvertFrom-Json }
   } catch {}
 
+  # 2026-12-21: 端口顺序 = 还活着的那次记录 → 固定沿用的 sticky → 才现抢一个。
+  $sticky = Get-BwPanelSticky
   if ($Port -le 0) {
     if ($prevServe -and [int]$prevServe.port -ge 1024 -and (Test-BwPortFree ([int]$prevServe.port))) {
       $Port = [int]$prevServe.port
+    } elseif (([int]$sticky.port -ge 1024) -and (Test-BwBrowserSafePort ([int]$sticky.port)) -and (Test-BwPortFree ([int]$sticky.port))) {
+      $Port = [int]$sticky.port
     } else {
       $Port = Get-BwPanelPort
     }
@@ -16286,6 +16320,7 @@ function Start-BwPanelServer {
 
   $token = [guid]::NewGuid().ToString('N')
   if ($prevServe -and ([string]$prevServe.token) -match '^[0-9a-f]{32}$') { $token = [string]$prevServe.token }
+  elseif (([string]$sticky.token) -match '^[0-9a-f]{32}$') { $token = [string]$sticky.token }
   $utf8 = New-Object System.Text.UTF8Encoding($false)
   $listener = $null
   try {
@@ -16294,6 +16329,8 @@ function Start-BwPanelServer {
   } catch {
     throw ('本地端口打不开: ' + $_.Exception.Message)
   }
+  # 端口确实起来了才记 sticky（起不来就别把这个端口写死）
+  Set-BwPanelSticky $Port $token
 
   # 2026-11-07: 面板一启动就把桌面百叶窗要用的 WPF 程序集与 P/Invoke 类型热好，
   # 之后点「立即换一张」立刻开始动画，不会先愣一下。
