@@ -10041,6 +10041,80 @@ function Test-BwImageOk([string]$path) {
   try { $im = [System.Drawing.Image]::FromFile($path); return $true } catch { return $false }
   finally { if ($im) { $im.Dispose() } }
 }
+
+# ── 2026-12-22：到点换图（-Quick）的时间预算 ──────────────────────────────
+# 事故：云端 5 台机器 19 条「准时换图异常 TimeoutExpired」（指纹 e77fbc046356618d，全在 2.5.9），
+# 守护等 75 秒没回来；同一台 3440x1440 的机器连「本地兜底 45 秒」也超（指纹 eb88662f7c830ca4）。
+# 逐段核对后不是某一条网络卡死，而是几段「看着便宜、其实不便宜」的活叠在换图节拍上：
+#   ① 图池维护（扫全库、逐张摸文件，杀软扫描时几十秒）被塞进了换图通道；
+#   ② 每一张候选都过 Test-BwImageOk —— 它要 GDI+ 整图解码，大图 + 慢盘单张上百毫秒，200 张就是几十秒；
+#   ③ 预抓本源 18 秒 + 本模式抓源 20 秒，两段网络预算 38 秒，还没算 PowerShell 冷启动。
+# 处理原则：这条通道给一个硬预算（$script:BwQuickDeadline），每段开始、每张候选都先问「还剩多少」；
+# 超了就立刻用最便宜的方式把图设上去 —— 到点换图宁可比例糊一点，也绝不能到点不换。
+function Test-BwQuickOutOfTime([int]$reserveSec = 0) {
+  if (-not $script:BwQuickDeadline) { return $false }
+  $t = $script:BwQuickDeadline
+  if ($reserveSec -gt 0) { $t = $t.AddSeconds(-1 * $reserveSec) }
+  return ((Get-Date) -ge $t)
+}
+function Get-BwQuickLeftSec {
+  if (-not $script:BwQuickDeadline) { return 999 }
+  return [int]((($script:BwQuickDeadline) - (Get-Date)).TotalSeconds)
+}
+# -Quick 通道专用的「便宜版」可用性判断：只看够不够大 + JPEG 头尾完整，不做 GDI+ 解码。
+# 图库里的图在下载时就过了整套校验（坏图早被挪进「坏图」目录），这一步足够挡住截断文件。
+function Test-BwImageOkFast([string]$path) {
+  if (-not $path) { return $false }
+  try { if (-not (Test-Path -LiteralPath $path)) { return $false } } catch { return $false }
+  try { if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -lt 100KB) { return $false } } catch { return $false }
+  try {
+    $fs = [System.IO.File]::OpenRead($path)
+    try {
+      if ($fs.Length -lt 4) { return $false }
+      $h = New-Object byte[] 3
+      if ($fs.Read($h, 0, 3) -lt 3) { return $false }
+      if (-not ($h[0] -eq 0xFF -and $h[1] -eq 0xD8 -and $h[2] -eq 0xFF)) { return $false }
+      $null = $fs.Seek(-2, [System.IO.SeekOrigin]::End)
+      $t = New-Object byte[] 2
+      if ($fs.Read($t, 0, 2) -lt 2) { return $false }
+      if (-not ($t[0] -eq 0xFF -and $t[1] -eq 0xD9)) { return $false }
+    } finally { $fs.Close() }
+  } catch { return $false }
+  return $true
+}
+# 只用进程内缓存里的尺寸（不为了判比例去解码一张图）。缓存里没有就返回 $null = 「尺寸未知」。
+function Get-BwImageSizeCached([string]$path) {
+  if (-not $path) { return $null }
+  if (-not $global:BWArtDimCache) { return $null }
+  $k = [string]$path
+  if ($global:BWArtDimCache.ContainsKey($k)) { return $global:BWArtDimCache[[string]$k] }
+  return $null
+}
+# 超时保护：不再挑「最合适」，只保证「能设上去」。从给定文件里随便取一张（看过的也算），
+# 便宜校验过一遍立刻设桌面并记账。返回 $true 表示桌面真的换了。
+function Invoke-BwQuickEmergencySet($s, $files, [string]$cur, [string]$why) {
+  try {
+    $cand = @($files | Where-Object { $_ } | Sort-Object { Get-Random })
+    foreach ($f in $cand) {
+      $p = ''
+      try { $p = [string]$f.FullName } catch { $p = [string]$f }
+      if ((-not $p) -or ($p -ieq $cur)) { continue }
+      if (-not (Test-BwImageOkFast $p)) { continue }
+      if (-not (Set-BwWall $p)) { continue }
+      $s.last_wall = $p
+      $s.shown = [int]$s.shown + 1
+      $s.last_swap = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+      Add-BwHist $s ([System.IO.Path]::GetFileName($p))
+      Add-BwSrcRot $p
+      try { if ($global:BWNoRepeat) { [void](Sync-BwQueue $s) } } catch {}
+      Save-BwStateKeepFav $s
+      Log ('准时换图(超时保护: ' + $why + '，剩余 ' + (Get-BwQuickLeftSec) + ' 秒，不再挑比例，直接设桌面) -> ' + [System.IO.Path]::GetFileName($p)) 'WARN'
+      return $true
+    }
+  } catch { Log ('准时换图(超时保护)本身出错: ' + $_.Exception.Message) 'WARN' }
+  return $false
+}
+
 # 「这张图 Windows 能不能打开」—— 给**用户自己放进图库的图**用的宽松校验。
 #
 # 为什么需要它: Test-BwImageOk 那套标准(>=100KB + 头 FF D8 FF + 尾 FF D9)是给
@@ -11399,7 +11473,14 @@ function Invoke-BwOnTimeSwap {
     # 2026-11-29 用户「看过的图片不会清理吗? 不会补图片吗?」：
     # 到点先整理当前模式库 —— 看过的移进本库「已看过」(可还原), 没看过的不足阈值就后台补新图。
     # 整理只动池子, 不占换图节拍; 出错也只记 WARN, 不影响这次换图。
-    try { [void](Invoke-BwPoolMaintain $s $mode $tag -NoRefill) } catch { Log ('图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+    # 2026-12-22：图池维护要扫全库、逐张摸文件，慢盘 + 杀软时几十秒都下不来 ——
+    # 它留在换图节拍上正是「到点 75 秒超时」的来源之一。到点通道（-Quick）只负责换图，
+    # 维护交给后台轮换（-Cycle 每轮都会做），非到点通道保持原样。
+    if ($script:BwQuickBudget) {
+      Log ('准时换图: 图池维护交给后台轮换（它要扫全库，不占换图节拍），本轮到点只换图')
+    } else {
+      try { [void](Invoke-BwPoolMaintain $s $mode $tag -NoRefill) } catch { Log ('图池维护异常(不影响换图): ' + $_.Exception.Message) 'WARN' }
+    }
     # 2026-12-03：图池维护也是耗时大头（大库 + 杀软扫描时每张都要摸一遍），超 5 秒就记一行，
     # 下次别的机器再报 175 秒，日志里能直接看出是哪一段吃的。
     if ($script:BwSwapT0) {
@@ -11420,12 +11501,25 @@ function Invoke-BwOnTimeSwap {
       # 永远卡在文件名升序的头部, 后面的图再新也轮不到, 不算"常看常新"。
       $fresh = @($files | Where-Object { -not $used.ContainsKey((Get-BwNameKey $_.Name)) } | Sort-Object { Get-Random })
       foreach ($f in @($fresh)) {
+        # 2026-12-22：每张候选前问一次预算；每张都用「便宜校验 + 只读缓存尺寸」，不再逐张整图解码。
+        if (Test-BwQuickOutOfTime 8) { Log ('准时换图: 候选还剩 ' + @($fresh).Count + ' 张，预算已到（剩 ' + (Get-BwQuickLeftSec) + ' 秒），转超时保护') 'WARN'; break }
         $p = [string]$f.FullName
         if (-not $p -or $p -ieq $cur) { continue }
         if (-not (Test-Path -LiteralPath $p)) { continue }
-        if (-not (Test-BwImageOk $p)) { continue }
-        $gd = $null
-        try { $gd = Get-BwImageSize $p } catch {}
+        if ($script:BwQuickBudget) {
+          if (-not (Test-BwImageOkFast $p)) { continue }
+          $gd = Get-BwImageSizeCached $p
+          # 比例闸门不能丢：只给「马上要判比例的这一张」解码，且整轮最多解 3 张。
+          # 这样既保住「不铺一张被裁一半的图」，又不会像以前那样把两百张候选全解一遍。
+          if ((-not $gd) -and ([int]$script:BwQuickDecodes -lt 3) -and (-not (Test-BwQuickOutOfTime 6))) {
+            $script:BwQuickDecodes = [int]$script:BwQuickDecodes + 1
+            try { $gd = Get-BwImageSize $p } catch {}
+          }
+        } else {
+          if (-not (Test-BwImageOk $p)) { continue }
+          $gd = $null
+          try { $gd = Get-BwImageSize $p } catch {}
+        }
         if ($gd -and ([int]$gd.H -gt 0)) {
           $iar = [double]$gd.W / [double]$gd.H
           if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
@@ -11454,12 +11548,22 @@ function Invoke-BwOnTimeSwap {
     $best = $null; $bestTrim = 1.0
     foreach ($pool in $pools) {
       foreach ($f in @($pool.Files)) {
+        if (Test-BwQuickOutOfTime 8) { break }
         try {
           $p = [string]$f.FullName
           if ((-not $p) -or ($p -ieq $cur) -or (-not (Test-Path -LiteralPath $p))) { continue }
-          if (-not (Test-BwImageOk $p)) { continue }
+          if ($script:BwQuickBudget) {
+            if (-not (Test-BwImageOkFast $p)) { continue }
+            $gd = Get-BwImageSizeCached $p
+            if ((-not $gd) -and ([int]$script:BwQuickDecodes -lt 3) -and (-not (Test-BwQuickOutOfTime 6))) {
+              $script:BwQuickDecodes = [int]$script:BwQuickDecodes + 1
+              try { $gd = Get-BwImageSize $p } catch {}
+            }
+          } else {
+            if (-not (Test-BwImageOk $p)) { continue }
+            $gd = Get-BwImageSize $p
+          }
           if ($used.ContainsKey((Get-BwNameKey $f.Name))) { continue }
-          $gd = Get-BwImageSize $p
           if (-not $gd -or ([int]$gd.H -le 0)) { continue }
           $tr = Get-BwTrimRatioMulti ([double]$gd.W / [double]$gd.H) $sar
           if (($tr -le 0.40) -and ($tr -lt $bestTrim)) {
@@ -11491,7 +11595,10 @@ function Invoke-BwOnTimeSwap {
     #   ② 抓不到 → 只在本模式库里轮回
     #   ③ 本模式库一张都挑不出来 → 才跨库借
     # BW_LOCAL_ONLY=1（守护超时后的二次跑）整段跳过，保证那一趟一定不联网。
-    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1')) {
+    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (Test-BwQuickOutOfTime 22)) {
+      Log ('准时换图: 预算只剩 ' + (Get-BwQuickLeftSec) + ' 秒，跳过「先抓本源」，直接用本地库换') 'WARN'
+    }
+    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (-not (Test-BwQuickOutOfTime 22))) {
       $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
       if ($preTag) {
         $preDebounce = $false
@@ -11573,8 +11680,10 @@ function Invoke-BwOnTimeSwap {
     $swapT0 = Get-Date
     # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」：守护发现这一步超时/失败后，
     # 会带 BW_LOCAL_ONLY=1 再跑一次 —— 这次不联网，直接从本地库借/轮回，保证图一定换。
-    if ($env:BW_LOCAL_ONLY -eq '1') {
-      Log ('准时换图: 本地兜底模式(不联网), 直接从本地库挑(模式 ' + $mode + ' 不变)')
+    if (($env:BW_LOCAL_ONLY -eq '1') -or (Test-BwQuickOutOfTime 18)) {
+      # 2026-12-22：本地兜底那趟本来就不许联网；正常那趟如果预算只剩不到 18 秒，也不再抓源，
+      # 免得把调用方的 75 秒等成超时（到点换图的第一目标是「换掉」，不是「换新」）。
+      Log ('准时换图: 本地兜底/预算不足(剩 ' + (Get-BwQuickLeftSec) + ' 秒)，不联网，直接从本地库挑(模式 ' + $mode + ' 不变)')
     } else {
       $global:BWHardDeadline = $swapT0.AddSeconds(20)
       Log ('准时换图: 开始 -> 模式 ' + $mode + '，本地实在一张都没有，才抓本源(硬截止 20 秒)')
@@ -11624,12 +11733,18 @@ function Invoke-BwOnTimeSwap {
       $usedNow = Get-BwUsedKeys $s
       $ownFresh = @($ownFiles | Where-Object { -not $usedNow.ContainsKey((Get-BwNameKey $_.Name)) } | Sort-Object { Get-Random })
       foreach ($f in @($ownFresh)) {
+        if (Test-BwQuickOutOfTime 8) { break }
         try {
           $p = [string]$f.FullName
           if ((-not $p) -or ($p -ieq $cur) -or (-not (Test-Path -LiteralPath $p))) { continue }
-          if (-not (Test-BwImageOk $p)) { continue }
-          $gd = $null
-          try { $gd = Get-BwImageSize $p } catch {}
+          if ($script:BwQuickBudget) {
+            if (-not (Test-BwImageOkFast $p)) { continue }
+            $gd = Get-BwImageSizeCached $p
+          } else {
+            if (-not (Test-BwImageOk $p)) { continue }
+            $gd = $null
+            try { $gd = Get-BwImageSize $p } catch {}
+          }
           if ($gd -and ([int]$gd.H -gt 0)) {
             $iar = [double]$gd.W / [double]$gd.H
             if (-not (Test-BwAspectFitMulti $iar $sar)) { continue }
@@ -11653,7 +11768,15 @@ function Invoke-BwOnTimeSwap {
     if ($script:BwSwapT0) {
       $elQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
       if ($elQ -ge 45) {
-        Log ('快速换图: 已用 ' + $elQ + ' 秒，不再继续找图（避免拖到 175 秒超时），交给本地兜底') 'WARN'
+        Log ('快速换图: 已用 ' + $elQ + ' 秒，不再继续找图（避免拖到调用方超时），先试超时保护') 'WARN'
+        # 2026-12-22：以前这里直接 return $false，等于把「到点没换」丢给守护再等 45 秒兜底；
+        # 现在先用最便宜的方式换掉，兜底只在真的一张可用图都没有时才发生。
+        $emFiles = @()
+        foreach ($poolE in $pools) { $emFiles += @($poolE.Files) }
+        if (Invoke-BwQuickEmergencySet $s $emFiles $cur ('整轮已用 ' + $elQ + ' 秒')) {
+          try { Start-BwBackfill 4 -Mode $mode -ForceDue } catch {}
+          return $true
+        }
         return $false
       }
     }
@@ -11680,14 +11803,25 @@ function Invoke-BwOnTimeSwap {
       } catch { $fbFiles = @() }
       $freshF = @($fbFiles | Where-Object { -not $used.ContainsKey((Get-BwNameKey $_.Name)) } | Sort-Object { Get-Random })
       foreach ($f in $freshF) {
+        if (Test-BwQuickOutOfTime 8) { break }
         try {
           $p = [string]$f.FullName
           if ((-not $p) -or ($p -ieq $cur) -or (-not (Test-Path -LiteralPath $p))) { continue }
-          if (-not (Test-BwImageOk $p)) { continue }
-          $gd = $null
-          try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
-          if (-not $gd -or ([int]$gd.H -le 0)) { continue }
-          if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          if ($script:BwQuickBudget) {
+            if (-not (Test-BwImageOkFast $p)) { continue }
+            $gd = Get-BwImageSizeCached $p
+            if ((-not $gd) -and ([int]$script:BwQuickDecodes -lt 3) -and (-not (Test-BwQuickOutOfTime 6))) {
+              $script:BwQuickDecodes = [int]$script:BwQuickDecodes + 1
+              try { $gd = Get-BwImageSize $p } catch {}
+            }
+          } else {
+            if (-not (Test-BwImageOk $p)) { continue }
+            $gd = $null
+            try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
+          }
+          if ($gd -and ([int]$gd.H -gt 0)) {
+            if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          } elseif (-not $script:BwQuickBudget) { continue }
           if (Set-BwWall $p) {
             $s.last_wall = $p
             $s.shown = [int]$s.shown + 1
@@ -11747,14 +11881,25 @@ function Invoke-BwOnTimeSwap {
       }
       $ord = @($allF | Where-Object { $_.FullName -ine $cur } | Sort-Object -Property @{ Expression = { $keyTime[[string]$_.FullName] } })
       foreach ($f in $ord) {
+        if (Test-BwQuickOutOfTime 8) { break }
         try {
           $p = [string]$f.FullName
           if ((-not $p) -or (-not (Test-Path -LiteralPath $p))) { continue }
-          if (-not (Test-BwImageOk $p)) { continue }
-          $gd = $null
-          try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
-          if (-not $gd -or ([int]$gd.H -le 0)) { continue }
-          if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          if ($script:BwQuickBudget) {
+            if (-not (Test-BwImageOkFast $p)) { continue }
+            $gd = Get-BwImageSizeCached $p
+            if ((-not $gd) -and ([int]$script:BwQuickDecodes -lt 3) -and (-not (Test-BwQuickOutOfTime 6))) {
+              $script:BwQuickDecodes = [int]$script:BwQuickDecodes + 1
+              try { $gd = Get-BwImageSize $p } catch {}
+            }
+          } else {
+            if (-not (Test-BwImageOk $p)) { continue }
+            $gd = $null
+            try { $gd = Get-BwImageSize $p } catch { Log ('读图片尺寸失败(跳过): ' + $p + ' ' + $_.Exception.Message) 'WARN' }
+          }
+          if ($gd -and ([int]$gd.H -gt 0)) {
+            if (-not (Test-BwAspectFitMulti ([double]$gd.W / [double]$gd.H) $sar)) { continue }
+          } elseif (-not $script:BwQuickBudget) { continue }
           if (Set-BwWall $p) {
             $s.last_wall = $p
             $s.shown = [int]$s.shown + 1
@@ -11769,7 +11914,16 @@ function Invoke-BwOnTimeSwap {
         } catch {}
       }
     } catch { Log ('准时换图: 轮回复用异常: ' + $_.Exception.Message) 'WARN' }
-    # 所有库都没有没看过的图了 —— 才退回"保持不动"
+    # 所有库都没有没看过的图了 —— 先用超时保护随便换一张（看过的也算），
+    # 真的一张可用图都没有才退回"保持不动"。2026-12-22：原来这里直接「保持不动 + 刷新 last_swap」，
+    # 守护读到 last_swap 变了就记「完成」，用户看到的是「到点一动不动」—— 到点换图绝不能这样收尾。
+    $emAll = @()
+    try { $emAll = @(Get-BwModePoolFiles (Get-BwConfig) $mode) } catch { $emAll = @() }
+    foreach ($poolE2 in $pools) { $emAll += @($poolE2.Files) }
+    if (Invoke-BwQuickEmergencySet $s $emAll $cur '所有库都看过了') {
+      try { Start-BwBackfill 8 -Mode $mode -ForceDue } catch {}
+      return $true
+    }
     # 2026-11-22 图荒根治: 兜底补货必须 -ForceDue 穿透低频闸门 ——
     # 否则连续 3 轮"新增0"进 pool_end 后, 后台补货被 next_try(次日08:00) 拦住,
     # 期间一张都不抓, 桌面就一直停在旧图, 用户体感"不换图了"。
@@ -18203,6 +18357,13 @@ if ($Quick) {
   $script:BwSwapT0 = Get-Date
   # 2026-12-03：这一轮走「总预算」—— 选图/合成/动画加起来超过 25 秒，就不再放动画、直奔设桌面。
   $script:BwQuickBudget = $true
+  # 2026-12-22：硬预算。守护等 75 秒（launcher QUICK_TIMEOUT_S），本地兜底那趟只等 45 秒
+  # （LOCAL_ONLY_TIMEOUT_S）；这里给 40 / 25 秒，留足设桌面 + 写状态的时间，
+  # 绝不让调用方等到超时（超时 = 报「准时换图异常」+ 桌面没换）。
+  $script:BwQuickDeadline = (Get-Date).AddSeconds(40)
+  if ($env:BW_LOCAL_ONLY -eq '1') { $script:BwQuickDeadline = (Get-Date).AddSeconds(25) }
+  # 整轮最多给 3 张候选做「整图解码」量比例，别再把两百张全解一遍（见 Test-BwImageOkFast 上方注释）。
+  $script:BwQuickDecodes = 0
   $rcQ = 1
   if (Wait-BwSwapMutex 2500) {
     try { if (Invoke-BwOnTimeSwap) { $rcQ = 0 } } catch { $rcQ = 1 } finally { Release-BwSwapMutex }
