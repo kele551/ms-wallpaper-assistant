@@ -1493,6 +1493,19 @@ function computeNext(){
 function tick(){
   var meter = $("cycMeter");
   var cfg = (S && S.cfg) || {};
+  /* 2026-12-23 用户「每天开机第一次」「没切换下次开机必须接换」:
+     必应模式不是"上次换上 + 24 小时"的滚动倒计时, 继续显示 HH:MM:SS 只会让人
+     以为要等满 24 小时才换。这里改成直说当日图是否已换上; 没换上就明确标"待补换"。 */
+  if (curMode() === "bing"){
+    if (meter) meter.style.width = "100%";
+    var d0 = new Date();
+    var ts = d0.getFullYear() + "-" + ("0" + (d0.getMonth()+1)).slice(-2) + "-" + ("0" + d0.getDate()).slice(-2);
+    var bd = (S && S.st && S.st.lastBingDate) ? String(S.st.lastBingDate).slice(0,10) : "";
+    if (cfg.auto_fetch === false) setText("cycPill", "已暂停");
+    else if (S && S.auto && S.auto.daemon === false) setText("cycPill", "后台未运行");
+    else setText("cycPill", bd === ts ? "今日已换" : "待补换");
+    return;
+  }
   if (!nextAt){
     if (meter) meter.style.width = "0%";
     setText("cycPill", (cfg.auto_fetch === false) ? "已暂停" : "—");
@@ -1791,7 +1804,7 @@ function render(s){
   var cycRow2 = $("cycChips");
   if (cycRow2) cycRow2.classList.toggle("locked", isBing);
   var hint = isBing
-    ? "必应模式：每天一张（" + fmtCycle(cycMin) + "）；倒计时由后台按当日图换上时刻给出，切回聚焦模式会还原原来的间隔"
+    ? "必应模式：每天开机第一次换当天新图；没换成不记账，下次开机第一件事继续补换（切回聚焦模式会还原原来的间隔）"
     : "每 " + fmtCycle(cycMin) + " 换一张 · 点一下直接切；滑块到 4 小时，更长用上面的档位";
   /* 2026-12-15: 全屏程序在前台 / 用电池时后台会按着不换, 这里必须说清,
      否则用户看到倒计时归零却不动, 只会以为"又坏了"。 */
@@ -1799,7 +1812,7 @@ function render(s){
     hint = "暂缓换图：" + s.pause.why + "（不扣库存，退出后第一轮立刻补换）· " + hint;
   }
   setText("cycHint", hint);
-  setText("setCycHint", isBing ? "必应模式：明天第一次开机换当天的新图" : "每多少分钟自动换一张");
+  setText("setCycHint", isBing ? "每天开机第一次换当天新图，没换成下次开机补换" : "每多少分钟自动换一张");
   /* 2026-11-05 用户定死: 「图库显示的张数应该在哪个模式就显示哪个模式的图片数量」。
      原来 focus / bing 都端 bing+spotlight 合计(截图里的 349), 与四个模式各管一库的口径不符。
      现在一律只报当前模式那个库的张数, 描述也写明是哪个库。 */
@@ -1843,7 +1856,7 @@ function render(s){
   });
   var modeHintTxt = {
     focus:   "当前是「只换聚焦」：只换 Windows 聚焦图，不掺必应、万象、随拍；按间隔自动轮换",
-    bing:    "当前是必应模式：只换必应每日一图，一天一张；不抓聚焦、不按间隔轮换",
+    bing:    "当前是必应模式：每天开机第一次换当天必应图，没换成下次开机补换；不抓聚焦、不按间隔轮换",
     commons: "当前是万象模式：只在万象图库里独立循环，按间隔自动轮换",
     picsum:  "当前是随拍模式：只在随拍图库里独立循环，按间隔自动轮换"
   }[mode] || "";
@@ -2471,7 +2484,7 @@ bindNum("numRecycle", "recycle_min_days");
    而服务端只会钉回 1440 —— 前端要是还弹一句"间隔已改成 10 分", 就是骗人。 */
 function bingLocked(){
   if (curMode() !== "bing") return false;
-  toast("必应模式固定 24 小时（每天一张），先切回「只换聚焦」才能改间隔", true);
+  toast("必应模式每天开机第一次换当天新图，不按间隔轮换；先切回「只换聚焦」才能改间隔", true);
   refresh(false);
   return true;
 }

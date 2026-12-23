@@ -11949,10 +11949,25 @@ function Invoke-BwCycle {
   if (-not $global:BWDry) {
     if (Test-Path -LiteralPath $cycLock) {
       $lkAge = 999.0
-      try { $lkAge = ((Get-Date) - (Get-Item -LiteralPath $cycLock).LastWriteTime).TotalMinutes } catch {}
-      if ($lkAge -lt 15) { Log ('轮换: 已有一次轮换在进行(锁龄 ' + [int]$lkAge + ' 分钟), 本次跳过'); return }
+      $lkPid = 0
+      try {
+        $lkRaw = [System.IO.File]::ReadAllText($cycLock).Trim()
+        $lkAge = ((Get-Date) - (Get-Item -LiteralPath $cycLock).LastWriteTime).TotalMinutes
+        if ($lkRaw -match '^(\d+)\|') { $lkPid = [int]$Matches[1] }
+      } catch {}
+      $lkAlive = $false
+      if ($lkPid -gt 0) {
+        try { $lkAlive = [bool](Get-Process -Id $lkPid -ErrorAction Stop) } catch {}
+      }
+      # 2026-12-23: 锁里记 PID。上次轮换进程崩了/被杀时立刻判陈旧锁放行,
+      # 不再让它白占 15 分钟(今早 08:46 的死锁把 08:48、08:53 两次开机补换全挡了)。
+      # 老格式锁(只有时间戳、没有 PID)仍按 15 分钟兜底, 保证并发语义不破。
+      if ($lkAlive -or ($lkPid -le 0 -and $lkAge -lt 15)) {
+        Log ('轮换: 已有一次轮换在进行(锁龄 ' + [int]$lkAge + ' 分钟), 本次跳过'); return
+      }
+      Log ('轮换: 上次轮换进程已退出(锁龄 ' + [int]$lkAge + ' 分钟), 接管陈旧锁')
     }
-    $lkVal = (Get-Date -Format 'o')
+    $lkVal = ([string]$PID + '|' + (Get-Date -Format 'o'))
     try { [System.IO.File]::WriteAllText($cycLock, $lkVal, (New-Object System.Text.UTF8Encoding($false))) } catch {}
   }
   # 每天顺带看一次有没有新版脚本: 只换脚本、不需要管理员权限。
@@ -12052,10 +12067,14 @@ function Invoke-BwCycle {
     $cycMode = Get-BwMode
     if (($cycMode -ne 'commons') -and ($cycMode -ne 'picsum') -and ($cycMode -ne 'wallhaven') -and ($s.last_bing_date -ne $today) -and (-not $paused)) {
       $meta = $null
-      for ($i = 1; $i -le 4; $i++) {
+      # 2026-12-23 用户「每天开机第一次」「没切换下次开机必须接换」:
+      # 开机头两三分钟网络常常还没起来, 原来 4 次 x 10 秒(40 秒)太短,
+      # 一失败就贴回昨天的图。改成 8 次 x 15 秒(约 2 分钟), 仍拿不到就不记账,
+      # 后台退避重试 + 下次开机第一件事继续补换, 绝不把昨天误记成今天。
+      for ($i = 1; $i -le 8; $i++) {
         $meta = Get-BwMeta 0
         if ($meta) { break }
-        Log ("必应: 网络未就绪, 第${i}次等待..."); Start-Sleep -Seconds 10
+        Log ("必应: 网络未就绪, 第${i}次等待..."); Start-Sleep -Seconds 15
       }
       $bday = ''
       if ($meta) { $bday = Get-BwDisplayDate $meta }
@@ -12109,7 +12128,7 @@ function Invoke-BwCycle {
         Save-BwStateKeepFav $s
         return
       }
-      Log '必应元数据取不到, 15 分钟后再试'
+      Log '必应元数据取不到, 今天不记账; 后台退避重试, 下次开机第一件事补换当日图'
       # 故意不 return: 继续往下走, 免得整条节奏卡在这里
     }
 
@@ -12357,8 +12376,8 @@ $global:BwPanelHtml = @'
 
   /* 2026-10-25（用户截图：控制台整页都是「—」）：连不上本机服务时，唯一的提示是顶栏
      那颗小胶囊，一滚动就没影了，剩下满屏"读不到值"看着像程序坏了。真实原因是控制台
-     服务闲置约 30 分钟自动退出（2026-12-21 起端口与令牌固定沿用，旧标签页能自己连回来）。
-     所以在内容区顶部（三个视图都看得见）钉一条说明，把话说清楚。 */
+     每从快捷图标打开一次就换一个随机端口、服务闲置约 30 分钟自动退出 —— 旧标签页永远
+     连不回去。所以在内容区顶部（三个视图都看得见）钉一条说明，把话说清楚。 */
   .offnote{display:flex;flex-direction:column;gap:var(--sp-2);align-items:flex-start;
            background:var(--danger-soft);border:1px solid var(--danger);border-radius:var(--r-card);
            padding:var(--sp-4);margin-bottom:var(--sp-4)}
@@ -12754,10 +12773,10 @@ $global:BwPanelHtml = @'
     <!-- 连不上本机服务时才会显示（默认 hidden），三个视图都在它下面，见 .offnote 注释 -->
     <div class="offnote" id="offNote" hidden>
       <b>这一页没连上本机服务，所以下面全是「—」</b>
-      <span>不是壁纸出了故障：控制台本地服务闲置约 30 分钟后会退出，但端口和令牌不会再变。
-        重新双击一次「桌面壁纸」（桌面上的图标、任务栏上钉着的那个、或者那个 exe，哪个顺手用哪个），
-        服务会在<strong>同一个地址</strong>起来，这一页点「重试」或切回前台就能自己连回来。</span>
-      <span>点「重试」或把这一页切回前台，都会自己重连。<i id="offWhy" class="muted xs"></i></span>
+      <span>不是壁纸出了故障：控制台每从「桌面壁纸」图标打开一次就换一个随机端口，服务闲置约 30 分钟也会自动退出，
+        旧标签页从此连不回去。重新双击一次「桌面壁纸」（桌面上的图标、任务栏上钉着的那个、或者那个 exe，
+        哪个顺手用哪个），就会开出一页新的控制台。</span>
+      <span>服务还活着的时候点「重试」也能连回来。<i id="offWhy" class="muted xs"></i></span>
       <button class="btn sm" id="offRetry">重试</button>
     </div>
     <!-- ============ 1. 当前 ============ -->
@@ -13687,6 +13706,19 @@ function computeNext(){
 function tick(){
   var meter = $("cycMeter");
   var cfg = (S && S.cfg) || {};
+  /* 2026-12-23 用户「每天开机第一次」「没切换下次开机必须接换」:
+     必应模式不是"上次换上 + 24 小时"的滚动倒计时, 继续显示 HH:MM:SS 只会让人
+     以为要等满 24 小时才换。这里改成直说当日图是否已换上; 没换上就明确标"待补换"。 */
+  if (curMode() === "bing"){
+    if (meter) meter.style.width = "100%";
+    var d0 = new Date();
+    var ts = d0.getFullYear() + "-" + ("0" + (d0.getMonth()+1)).slice(-2) + "-" + ("0" + d0.getDate()).slice(-2);
+    var bd = (S && S.st && S.st.lastBingDate) ? String(S.st.lastBingDate).slice(0,10) : "";
+    if (cfg.auto_fetch === false) setText("cycPill", "已暂停");
+    else if (S && S.auto && S.auto.daemon === false) setText("cycPill", "后台未运行");
+    else setText("cycPill", bd === ts ? "今日已换" : "待补换");
+    return;
+  }
   if (!nextAt){
     if (meter) meter.style.width = "0%";
     setText("cycPill", (cfg.auto_fetch === false) ? "已暂停" : "—");
@@ -13985,7 +14017,7 @@ function render(s){
   var cycRow2 = $("cycChips");
   if (cycRow2) cycRow2.classList.toggle("locked", isBing);
   var hint = isBing
-    ? "必应模式：每天一张（" + fmtCycle(cycMin) + "）；倒计时由后台按当日图换上时刻给出，切回聚焦模式会还原原来的间隔"
+    ? "必应模式：每天开机第一次换当天新图；没换成不记账，下次开机第一件事继续补换（切回聚焦模式会还原原来的间隔）"
     : "每 " + fmtCycle(cycMin) + " 换一张 · 点一下直接切；滑块到 4 小时，更长用上面的档位";
   /* 2026-12-15: 全屏程序在前台 / 用电池时后台会按着不换, 这里必须说清,
      否则用户看到倒计时归零却不动, 只会以为"又坏了"。 */
@@ -13993,7 +14025,7 @@ function render(s){
     hint = "暂缓换图：" + s.pause.why + "（不扣库存，退出后第一轮立刻补换）· " + hint;
   }
   setText("cycHint", hint);
-  setText("setCycHint", isBing ? "必应模式：明天第一次开机换当天的新图" : "每多少分钟自动换一张");
+  setText("setCycHint", isBing ? "每天开机第一次换当天新图，没换成下次开机补换" : "每多少分钟自动换一张");
   /* 2026-11-05 用户定死: 「图库显示的张数应该在哪个模式就显示哪个模式的图片数量」。
      原来 focus / bing 都端 bing+spotlight 合计(截图里的 349), 与四个模式各管一库的口径不符。
      现在一律只报当前模式那个库的张数, 描述也写明是哪个库。 */
@@ -14037,7 +14069,7 @@ function render(s){
   });
   var modeHintTxt = {
     focus:   "当前是「只换聚焦」：只换 Windows 聚焦图，不掺必应、万象、随拍；按间隔自动轮换",
-    bing:    "当前是必应模式：只换必应每日一图，一天一张；不抓聚焦、不按间隔轮换",
+    bing:    "当前是必应模式：每天开机第一次换当天必应图，没换成下次开机补换；不抓聚焦、不按间隔轮换",
     commons: "当前是万象模式：只在万象图库里独立循环，按间隔自动轮换",
     picsum:  "当前是随拍模式：只在随拍图库里独立循环，按间隔自动轮换"
   }[mode] || "";
@@ -14665,7 +14697,7 @@ bindNum("numRecycle", "recycle_min_days");
    而服务端只会钉回 1440 —— 前端要是还弹一句"间隔已改成 10 分", 就是骗人。 */
 function bingLocked(){
   if (curMode() !== "bing") return false;
-  toast("必应模式固定 24 小时（每天一张），先切回「只换聚焦」才能改间隔", true);
+  toast("必应模式每天开机第一次换当天新图，不按间隔轮换；先切回「只换聚焦」才能改间隔", true);
   refresh(false);
   return true;
 }
@@ -17591,6 +17623,7 @@ function Get-BwPanelState {
       lastWall = $lastWall
       lastDisplay = $lastDisplay
       lastSwap = $lastSwap
+      lastBingDate = [string]$s.last_bing_date
       queue    = $queueCount
       shown    = $shown
     }
