@@ -80,3 +80,6 @@ new_function.txt
 远端开关.json
 运行标记-*.json
 崩溃转储.txt
+
+# 2026-12-24 打包产物：exe 旁边的 *.exe.config 是构建生成的侧车文件，不入库
+*.exe.config

@@ -47,6 +47,19 @@ BANNED = [
 FAILS = []
 
 
+def _out(b):
+    """子进程输出解码。原来写死 gbk，遇到控制台编码是 UTF-8(65001) 的机器就整段乱码，
+    「语法错误数: 0」被解成「璇娉曢敊璇鏁: 0」，明明通过也判成失败。先试 UTF-8 再退回 GBK。"""
+    if not b:
+        return ''
+    for enc in ('utf-8', 'gbk'):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return b.decode('utf-8', 'ignore')
+
+
 def check(name, cond, extra=''):
     if cond:
         print('[ok] %s' % name)
@@ -111,7 +124,7 @@ exit $bad.Count
     open(ps1, 'w', encoding='utf-8-sig').write(harness)   # PowerShell 要 BOM，否则中文注释打断解析
     r = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1],
                        capture_output=True)
-    print((r.stdout.decode('gbk', 'ignore') or r.stderr.decode('gbk', 'ignore')).strip())
+    print(_out(r.stdout) or _out(r.stderr).strip())
     check('判据全部符合', r.returncode == 0, r.returncode)
 
     print('---- 3) 连挑 200 次端口：一个禁行端口都不许出现，且当场真能 bind')
@@ -131,7 +144,7 @@ exit $(if ($hit.Count -eq 0 -and $ok) { 0 } else { 1 })
     open(ps2, 'w', encoding='utf-8-sig').write(loop)
     r2 = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps2],
                         capture_output=True)
-    print((r2.stdout.decode('gbk', 'ignore') or r2.stderr.decode('gbk', 'ignore')).strip())
+    print(_out(r2.stdout) or _out(r2.stderr).strip())
     check('200 次都不踩雷', r2.returncode == 0, r2.returncode)
 
     print('---- 4) 反证（确定性）：把系统取端口换成桩，禁行端口必须被绕开')
@@ -179,7 +192,7 @@ exit $(if ($script:bad.Count -eq 0) { 0 } else { 1 })
     open(ps3, 'w', encoding='utf-8-sig').write(stub)
     r3 = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps3],
                         capture_output=True)
-    print((r3.stdout.decode('gbk', 'ignore') or r3.stderr.decode('gbk', 'ignore')).strip())
+    print(_out(r3.stdout) or _out(r3.stderr).strip())
     check('系统发到禁行端口一定被绕开', r3.returncode == 0, r3.returncode)
 
     # 4d) 真机连发仅供参考：本机动态端口段压在低区时才会撞雷，压在高区就一次不撞，
@@ -199,7 +212,7 @@ Write-Host ('（参考）系统裸发 ' + $n + ' 次：区间 ' + $min + '-' + $
     open(ps4, 'w', encoding='utf-8-sig').write(raw)
     r4 = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps4],
                         capture_output=True)
-    print((r4.stdout.decode('gbk', 'ignore') or r4.stderr.decode('gbk', 'ignore')).strip())
+    print(_out(r4.stdout) or _out(r4.stderr).strip())
 
     print('---- 5) 整份 core.ps1 语法')
     syn = ("$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$null,[ref]$e);"
@@ -208,7 +221,7 @@ Write-Host ('（参考）系统裸发 ' + $n + ' 次：区间 ' + $min + '-' + $
     open(ps5, 'w', encoding='utf-8-sig').write(syn)
     r5 = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps5],
                         capture_output=True)
-    out5 = (r5.stdout.decode('gbk', 'ignore') or r5.stderr.decode('gbk', 'ignore')).strip()
+    out5 = _out(r5.stdout) or _out(r5.stderr).strip()
     print(out5)
     check('core.ps1 语法通过', '语法错误数: 0' in out5, out5[:120])
 
