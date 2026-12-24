@@ -293,10 +293,12 @@ def hardcoded(copies):
             if v.startswith("#") and len(v) in (4, 7):
                 vals.setdefault(norm(v), set()).add(k)
     hits = {}
-    page_files = {c[0] for c in copies}
+    skip = set()
+    for label, th, d in copies:            # 页面与镜像本身就是令牌住的地方，不算「照抄」
+        skip.add(label.split(":", 1)[0].replace("镜像 ", "").strip().replace("\\", "/"))
     for p in _walk(CODE_EXT):
         rel = os.path.relpath(p, BASE).replace("\\", "/")
-        if rel in page_files:
+        if rel in skip:
             continue
         text = _read(p)
         for hexv, toks in vals.items():
