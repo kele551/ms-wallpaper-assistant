@@ -272,9 +272,11 @@ def write_block(block):
         act = "已刷新"
     else:
         if not cur.strip():
+            name = os.path.basename(BASE)
+            if name.lower() in ("repo", "src", "app"):      # 目录名叫 repo 时用上一级项目名
+                name = os.path.basename(os.path.dirname(BASE))
             cur = ("# %s · 助手须知\n\n本文件给 AI 助手读：改动前先看这里，别凭记忆猜参数。\n"
-                   "项目规则以 `F:\\AgentWorkspace\\AGENTS.md` 与 `rules\\` 为准。\n\n"
-                   % os.path.basename(BASE))
+                   "项目规则以 `F:\\AgentWorkspace\\AGENTS.md` 与 `rules\\` 为准。\n\n" % name)
         sep = "" if cur.endswith("\n\n") else ("\n" if cur.endswith("\n") else "\n\n")
         new = cur + sep + block + "\n"
         act = "已追加"
