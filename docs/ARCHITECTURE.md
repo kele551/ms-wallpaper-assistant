@@ -34,6 +34,7 @@
 | `tools/make_version_json.py` | 生成 `version.json`（脚本指纹），并用私钥签出 `version.json.sig` | 发版链路 |
 | `tools/publish.py` | 一键发布：改版本号 → 打包 → 生成升级源 → 双平台提交/发行版 → 验真 | 发版链路 |
 | `tools/preflight_release.py` | **发版前自检闸门**（版本一致性、冷启动、完整升级演练、失败分支、还原） | 发版前必跑；新增检查项 |
+| `tools/ui_index.py` | **设计令牌索引**：`panel.html` 的 `:root` / `[data-theme="light"]` 是唯一出处，`core.ps1` 里内嵌的那份是镜像；`init` 把令牌表写进 `AGENTS.md` 受管块，`check` 抓块过期与页面↔内嵌副本漂移 | 改面板配色后跑；忘了 `embed_panel.py` 时它会报出来 |
 | `tests/test_all.py`、`tests/syn.ps1`、`tests/gen_ps_test.py` | 端到端与菜单层测试、脚本同步 | 改逻辑后回归 |
 | `docs/` | 治理文档（合规 / 安全 / 贡献 / 签名政策 / 行为准则 / 更新记录 / 英文说明） | 文档类改动 |
 

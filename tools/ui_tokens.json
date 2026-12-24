@@ -1,0 +1,10 @@
+{
+  "pages": ["panel.html"],
+  "mirrors": [
+    {
+      "file": "core.ps1",
+      "kind": "css-text",
+      "region": ["# >>> PANEL_HTML_BEGIN", "# <<< PANEL_HTML_END"]
+    }
+  ]
+}
