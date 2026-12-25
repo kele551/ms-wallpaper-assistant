@@ -1956,7 +1956,32 @@ function Invoke-BwScriptUpdate {
     }
   } catch {}
   $needLau = [bool]($tgtLau -and $lau -and ((Compare-BwVer $tgtLau $lau) -gt 0))
-  if ((Compare-BwVer ([string]$info.version) $local) -le 0) {
+  # 2026-12-25（用户「版本号迭代太快」）：允许**同版本号**的脚本热更。
+  # 以前只要 version <= 本机就直接 return，于是任何一个小修都必须先抬一版号才拉得到，
+  # 一周能跳出好几个 2.5.x。现在：版本相同、而升级源里 scripts 段的 sha256 与本机文件
+  # 对不上 —— 就是同号热更，照常下载安装（下载循环里还会跳过 sha 已一致的文件）。
+  # 版本「低于」本机时一律不动（防降级），这条口径不变。
+  $sameVerHot = $false
+  if ((Compare-BwVer ([string]$info.version) $local) -eq 0) {
+    try {
+      if ($info.scripts) {
+        foreach ($pS in @($info.scripts.PSObject.Properties)) {
+          $nmS = [string]$pS.Name
+          $wantS = ''
+          try { $wantS = ([string]$pS.Value.sha256).ToUpper().Trim() } catch {}
+          if ((-not $nmS) -or (-not $wantS)) { continue }
+          if ($nmS -notmatch '^[A-Za-z0-9_\u4e00-\u9fa5\.\-]+\.(ps1|py)$') { continue }
+          $lpS = Join-Path $global:BWRoot $nmS
+          if (-not (Test-Path -LiteralPath $lpS)) { $sameVerHot = $true; break }
+          $lsS = ''
+          try { $lsS = Get-BwSha256Hex ([System.IO.File]::ReadAllBytes($lpS)) } catch { $lsS = '' }
+          if ($lsS -ne $wantS) { $sameVerHot = $true; break }
+        }
+      }
+    } catch {}
+    if ($sameVerHot) { Log ('升级检查: 版本同为 v' + $local + '，但升级源里的脚本 sha256 与本机不一致 -> 按同号热更安装') }
+  }
+  if ((Compare-BwVer ([string]$info.version) $local) -le 0 -and (-not $sameVerHot)) {
     # 2026-10-05 修: 版本横幅要放在"是否真的需要升级"判断**之后**。
     # 本机脚本比升级源新时(例如刚热更过、而线上还没发新版), 原来会画出
     # `v2.0.8 ====> v2.0.7` 这种"从新指向旧"的箭头, 看着像要降级 —— 用户已经看到过。
@@ -1998,6 +2023,16 @@ if ($Animated) { Show-BwUpGradeStep 1 3 '连接升级源' $true ('升级源: ' +
       Log ('升级失败: 升级源里 ' + $nm + ' 没有 sha256, 按 fail-closed 拒绝升级(保持旧版)')
       if (-not $Quiet) { Write-Host ('  升级源缺少 ' + $nm + ' 的 sha256, 拒绝升级(保持旧版)') -ForegroundColor Red }
       return $false
+    }
+    # 2026-12-25：同号热更时不必重下已经一致的文件（core.ps1 已经 1MB 多，慢网口一次 60 秒）。
+    if ($sameVerHot) {
+      try {
+        $lpN = Join-Path $global:BWRoot $nm
+        if (Test-Path -LiteralPath $lpN) {
+          $lsN = Get-BwSha256Hex ([System.IO.File]::ReadAllBytes($lpN))
+          if ($lsN -eq $want) { Log ('升级(同号热更): ' + $nm + ' 本机 sha 已一致, 跳过下载'); continue }
+        }
+      } catch {}
     }
     # 2026-12-21 issue #12/#13 发包实测: core.ps1 已经 1MB 多，raw 慢网口要 60 秒上下，
     # 原来用默认 20 秒超时 -> "下载 core.ps1 没成功, 保持旧版"，用户永远收不到热更。
@@ -3412,8 +3447,16 @@ function Set-BwWall([string]$path) {
     return $true
   }
   # 2026-10-09: 小图不放大 —— 需要的话现场合成一张"1:1 居中 + 模糊底"(有缓存就用缓存)。
-  $target = Get-BwArtFitWall $path
-  if (-not $target) { $target = $path }
+  # 2026-12-25：到点通道剩不到 12 秒时绝不现场合成 —— 超宽 4K 图 + 慢盘 + 杀软时一次合成
+  # 几十秒，外面 75 秒一等就报「准时换图异常」。这时候直接把原图设上，合成交给后台那趟。
+  $target = $null
+  if ($script:BwQuickBudget -and ($null -ne $script:BwQuickDeadline) -and ((Get-BwQuickLeftSec) -lt 12)) {
+    $target = $path
+    Log ('准时换图: 剩 ' + (Get-BwQuickLeftSec) + ' 秒，跳过小图合成直接设原图（合成交给后台）') 'WARN'
+  } else {
+    $target = Get-BwArtFitWall $path
+    if (-not $target) { $target = $path }
+  }
   $cur = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue).Wallpaper
   # 2026-12-03 别的机器上到点换图卡到 175 秒：这一段里最贵的是「百叶窗动画」和「小图合成」，
   # 都是观感上的事、不该让步进（feed）去卡住换图。给 -Quick 一条总预算：超过 25 秒就跳过动画，
@@ -11430,7 +11473,9 @@ function Stop-BwStaleQuickSwap {
   # 200 秒 = 远超它自己的 110 秒抓源硬截止，还能活着就是卡住了（多半在等锁或网络挂死）。
   try {
     $now = Get-Date; $me = $PID; $killed = 0
-    $ps = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)
+    # 2026-12-25：CIM 查询本身也可能慢（WMI 服务忙、机器刚开机），给 3 秒上限；
+    # 到点换图不能被「查一下谁卡住了」这件事拖住。
+    $ps = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -OperationTimeoutSec 3 -ErrorAction SilentlyContinue)
     foreach ($p in $ps) {
       if ([int]$p.ProcessId -eq $me) { continue }
       $cl = [string]$p.CommandLine
@@ -11491,6 +11536,22 @@ function Invoke-BwOnTimeSwap {
     $pools += [PSCustomObject]@{ Tag = $tag; Files = @(Get-BwRotPool) }
     $gs = Get-BwScreenSize
     $sar = if ([int]$gs.H -gt 0) { [double]$gs.W / [double]$gs.H } else { 16.0 / 9.0 }
+    # 2026-12-25：以前预算闸门只管「每张候选之前」，扫图池这一步（Get-BwRotPool + 目录枚举 +
+    # 状态反序列化）整段在闸门之外。大库 + 慢盘 + 杀软时这一段就能吃掉十几秒，之后每张候选
+    # 又被 8 秒保留量挡住，于是整轮一路磨到墙钟 —— 这里补两道：先记耗时，再在预算见底时直接设图。
+    if ($script:BwSwapT0) {
+      $elP = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
+      if ($elP -ge 3) { Log ('准时换图: 扫图池用了 ' + $elP + ' 秒（剩 ' + (Get-BwQuickLeftSec) + ' 秒）') 'WARN' }
+    }
+    if ($script:BwQuickBudget -and (Test-BwQuickOutOfTime 14)) {
+      Log ('准时换图: 图池扫完已用 ' + [int]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒，剩 ' + (Get-BwQuickLeftSec) + ' 秒，不再逐张挑，直接超时保护设一张') 'WARN'
+      $emFilesP = @()
+      foreach ($poolP in $pools) { $emFilesP += @($poolP.Files) }
+      if (Invoke-BwQuickEmergencySet $s $emFilesP $cur '扫完图池预算已到') {
+        try { Start-BwBackfill 4 -Mode $mode -ForceDue } catch {}
+        return $true
+      }
+    }
     foreach ($pool in $pools) {
       $files = @($pool.Files)
       if ($files.Count -eq 0) { continue }
@@ -11595,10 +11656,13 @@ function Invoke-BwOnTimeSwap {
     #   ② 抓不到 → 只在本模式库里轮回
     #   ③ 本模式库一张都挑不出来 → 才跨库借
     # BW_LOCAL_ONLY=1（守护超时后的二次跑）整段跳过，保证那一趟一定不联网。
-    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (Test-BwQuickOutOfTime 22)) {
+    # 2026-12-25：到点通道（-Quick）整段不联网。云端的「准时换图异常 TimeoutExpired」（2.5.12 仍有
+    # 46 条、14 台）就是这条 75 秒墙被两段抓源（18 + 20 秒）+ 合成 + 脚本冷启动一起顶穿的；
+    # 到点换图的第一目标是「换掉」，抓新图由后台轮换/补货（Start-BwBackfill）兜着走。
+    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (-not $script:BwQuickBudget) -and (Test-BwQuickOutOfTime 22)) {
       Log ('准时换图: 预算只剩 ' + (Get-BwQuickLeftSec) + ' 秒，跳过「先抓本源」，直接用本地库换') 'WARN'
     }
-    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (-not (Test-BwQuickOutOfTime 22))) {
+    if (($mode -ne 'bing') -and ($env:BW_LOCAL_ONLY -ne '1') -and (-not $script:BwQuickBudget) -and (-not (Test-BwQuickOutOfTime 22))) {
       $preTag = switch ($mode) { 'focus' {'聚焦'} 'commons' {'万象'} 'picsum' {'随拍'} 'wallhaven' {'精选'} default {''} }
       if ($preTag) {
         $preDebounce = $false
@@ -11680,7 +11744,10 @@ function Invoke-BwOnTimeSwap {
     $swapT0 = Get-Date
     # 2026-11-29 用户「到时间桌面的壁纸根本不会切换」：守护发现这一步超时/失败后，
     # 会带 BW_LOCAL_ONLY=1 再跑一次 —— 这次不联网，直接从本地库借/轮回，保证图一定换。
-    if (($env:BW_LOCAL_ONLY -eq '1') -or (Test-BwQuickOutOfTime 18)) {
+    if ($script:BwQuickBudget) {
+      # 2026-12-25：到点通道不联网（见上），这一段现在只是留日志，说明为什么没抓新图。
+      Log ('准时换图: 到点通道不联网（抓新图交给后台轮换/补货），直接从本地库挑(模式 ' + $mode + ' 不变)')
+    } elseif (($env:BW_LOCAL_ONLY -eq '1') -or (Test-BwQuickOutOfTime 18)) {
       # 2026-12-22：本地兜底那趟本来就不许联网；正常那趟如果预算只剩不到 18 秒，也不再抓源，
       # 免得把调用方的 75 秒等成超时（到点换图的第一目标是「换掉」，不是「换新」）。
       Log ('准时换图: 本地兜底/预算不足(剩 ' + (Get-BwQuickLeftSec) + ' 秒)，不联网，直接从本地库挑(模式 ' + $mode + ' 不变)')
@@ -11767,8 +11834,13 @@ function Invoke-BwOnTimeSwap {
     # 返回失败，守护会立刻用 BW_LOCAL_ONLY=1 再跑一次纯本地换图（实测 6 秒），图一定换得掉。
     if ($script:BwSwapT0) {
       $elQ = [int]((Get-Date) - $script:BwSwapT0).TotalSeconds
-      if ($elQ -ge 45) {
-        Log ('快速换图: 已用 ' + $elQ + ' 秒，不再继续找图（避免拖到调用方超时），先试超时保护') 'WARN'
+      # 2026-12-25：到点通道不联网以后，正常一轮只要 5~15 秒；30 秒还没换掉就说明某一段出问题了，
+      # 直接走超时保护（别再等到 45 秒，把调用方的 75 秒墙留满余量）。
+      $qLimit = 45
+      if ($script:BwQuickBudget) { $qLimit = 30 }
+      $qLow = ($script:BwQuickBudget -and ($null -ne $script:BwQuickDeadline) -and ((Get-BwQuickLeftSec) -le 8))
+      if (($elQ -ge $qLimit) -or $qLow) {
+        Log ('快速换图: 已用 ' + $elQ + ' 秒（剩 ' + (Get-BwQuickLeftSec) + ' 秒），不再继续找图（避免拖到调用方超时），先试超时保护') 'WARN'
         # 2026-12-22：以前这里直接 return $false，等于把「到点没换」丢给守护再等 45 秒兜底；
         # 现在先用最便宜的方式换掉，兜底只在真的一张可用图都没有时才发生。
         $emFiles = @()
@@ -18385,8 +18457,6 @@ function Invoke-BwPanelSetBase([string]$target) {
 
 # 到点准时换图（守护进程调用）：纯本地、零网络、不删图，退出码 0 = 换成功。
 if ($Quick) {
-  # 2026-12-02：先结束卡死的上一轮，再抢「一次只许一轮换图」的闸（抢不到就快速返回，不排队）。
-  Stop-BwStaleQuickSwap
   $script:BwSwapT0 = Get-Date
   # 2026-12-03：这一轮走「总预算」—— 选图/合成/动画加起来超过 25 秒，就不再放动画、直奔设桌面。
   $script:BwQuickBudget = $true
@@ -18395,6 +18465,9 @@ if ($Quick) {
   # 绝不让调用方等到超时（超时 = 报「准时换图异常」+ 桌面没换）。
   $script:BwQuickDeadline = (Get-Date).AddSeconds(40)
   if ($env:BW_LOCAL_ONLY -eq '1') { $script:BwQuickDeadline = (Get-Date).AddSeconds(25) }
+  # 2026-12-25：交接旧卡死进程这一步以前排在预算之外，它自己要拉全表 Win32_Process（慢机器上
+  # 数秒到十几秒），那几秒既不算预算也不留日志 —— 现在挪到预算之后，好让它一起被算进去。
+  Stop-BwStaleQuickSwap
   # 整轮最多给 3 张候选做「整图解码」量比例，别再把两百张全解一遍（见 Test-BwImageOkFast 上方注释）。
   $script:BwQuickDecodes = 0
   $rcQ = 1
