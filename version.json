@@ -1,11 +1,11 @@
 {
-  "version": "2.5.14",
+  "version": "2.5.15",
   "min_launcher": "2.5.9",
   "launcher_version": "2.5.12",
-  "notes": "到点换图彻底不联网、同版本号热更。① -Quick 通道两段抓源（18 秒 + 20 秒）整段移出，抓新图交给后台轮换/补货，云端 2.5.12 仍有 46 条「准时换图异常 TimeoutExpired」（14 台）就是这两段加合成、脚本冷启动一起顶穿 75 秒墙；② 扫图池与「小图合成」纳入预算：扫完已用 14 秒、或剩不到 12 秒，直接超时保护设一张，不再现场合成大图；③ 交接旧卡死进程挪进预算内，CIM 查询加 3 秒上限；整轮兜底从 45 秒收到 30 秒（剩 8 秒也直接兜底）。另外脚本升级支持同版本号按 sha256 差异刷新（以后小修不再为了能被拉到而跳版本号，版本号不再一周跳几个）；min_launcher 仍 2.5.9、launcher_version 仍 2.5.12，主程序不用重下。",
+  "notes": "2.5.15：上报带上脚本热更版本。以前云端 version 只有启动器常量(2.5.12)和 menu 常量(2.5.9)，看不出脚本升到哪版、哪台机器没升；现在 core.ps1 每天发一条「使用心跳」，version=脚本版本、build_id=脚本/主程序，节流按天+版本，失败落待发队列。顺带把心跳挪进到点通道，换图超过 20 秒就跳过，不占 75 秒硬墙。",
   "scripts": {
     "core.ps1": {
-      "sha256": "2F75C370B2EB5E99B1DF23F0EE9598CC4FAD6D7F93FA902893F70BFCEE53E4BB",
+      "sha256": "15F55310AAC9DE397F3930A63F2AF7A26A90E22807AA4780E1BA09924E5517A9",
       "url": "https://raw.githubusercontent.com/kele551/ms-wallpaper-assistant/main/core.ps1"
     },
     "menu.ps1": {

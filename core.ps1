@@ -276,7 +276,8 @@ function Get-BwEnvFacts {
   return $f
 }
 
-function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error') {
+function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'error', [string]$severity = 'error',
+                             [string]$verOverride = '', [string]$buildOverride = '') {
   # 2026-12-19 用户「控制面板打不开不能上传错误应该修复」：
   # 面板/浏览器起不来以前只记 WARN 日志，云端错误库看不到。这里由 core.ps1 自己 POST 一行。
   # 为什么不走 Python 上报模块：错误上报.py 是被 --hidden-import 编进 exe 的 PYZ 的，
@@ -316,6 +317,10 @@ function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'e
   if ($event) {
     $ver = ''
     try { $ver = [string]$global:BWVersion } catch {}
+    # 2026-12-26：脚本心跳要报「脚本热更版本」，不能报 menu.ps1 那个常量，所以留了两个覆盖口。
+    if ($verOverride) { $ver = $verOverride }
+    $bv = $ver
+    if ($buildOverride) { $bv = $buildOverride }
     $row = [ordered]@{
       project = 'wallpaper'
       report_id = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
@@ -323,7 +328,7 @@ function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'e
       exc_type = ''
       stack_tail = [string]$detail
       version = $ver
-      build_id = $ver
+      build_id = $bv
       provider = 'wallpaper'
       day = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
       kind = $kind
@@ -356,6 +361,41 @@ function Write-BwReportEvent([string]$event, [string]$detail, [string]$kind = 'e
     elseif (Test-Path -LiteralPath $pend) { Remove-Item -LiteralPath $pend -Force }
   } catch {}
   return $sent
+}
+
+function Send-BwScriptHeartbeat {
+  # 2026-12-26 用户「上报里带不上脚本热更版本？」：
+  # 云端 errors.version 只有两个来源 —— launcher.py 的 VERSION（打进 exe，现为 2.5.12）和
+  # menu.ps1 的 $global:BWVersion（2.5.9 常量）。脚本热更版本只写在数据目录 .version（2.5.14），
+  # 从来没进过上报，于是「哪些机器升到 2.5.14、还有谁没升」在云端看不见，只能靠事件消失猜。
+  # 这里每天发一条 usage 心跳：version = 脚本版本，build_id = 脚本 / 主程序，一台机器一天一条。
+  # 节流靠数据目录里的 脚本心跳.json（同一天 + 同版本就不再发）；发送失败会落 上报待发.jsonl，
+  # 下一次任何上报顺带补发，绝不因为心跳卡住换图。
+  $dir = $global:BWRoot
+  if (-not $dir) { return }
+  $sv = ''
+  try { $sv = [string](Get-BwLocalScriptVer) } catch {}
+  if (-not $sv) { return }
+  $lv = ''
+  try { $lv = [string](Get-BwLauncherVer) } catch {}
+  $today = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
+  $stamp = Join-Path $dir '脚本心跳.json'
+  try {
+    if (Test-Path -LiteralPath $stamp) {
+      $o = (Get-Content -LiteralPath $stamp -Raw -Encoding UTF8) | ConvertFrom-Json
+      if (([string]$o.day -eq $today) -and ([string]$o.ver -eq $sv)) { return }
+    }
+  } catch {}
+  $ok = $false
+  try { $ok = Write-BwReportEvent '使用心跳' ('脚本 ' + $sv + ' · 主程序 ' + $lv) 'usage' 'info' $sv ($sv + ' / ' + $lv) } catch { $ok = $false }
+  # 发不出去也已经落进 上报待发.jsonl，后面任何一条上报都会顺带补发 —— 所以照样打标记，
+  # 免得机器断网时每个节拍都白等一次 HTTP 超时。
+  try {
+    $e = New-Object System.Text.UTF8Encoding($false)
+    $j = '{"day":"' + $today + '","ver":"' + $sv + '","at":"' + [DateTime]::UtcNow.ToString('s') + 'Z","sent":' + ([int][bool]$ok) + '}'
+    [IO.File]::WriteAllText($stamp, $j, $e)
+  } catch {}
+  Log ('脚本心跳: 脚本 ' + $sv + ' / 主程序 ' + $lv + ' 已发送=' + [string]$ok)
 }
 
 function New-BwDir([string]$dir) {
@@ -18477,6 +18517,13 @@ if ($Quick) {
     Log ('快速换图: 已有一轮在换（' + [string]((Get-Date) - $script:BwSwapT0).TotalSeconds + ' 秒内没抢到闸），这次不排队，直接交给调用方')
     $rcQ = 0
   }
+  # 2026-12-26：每天给云端发一条「脚本版本心跳」，否则脚本热更到没到根本看不见。
+  # 只在换图已经做完、且整轮还有余量时发（最坏 +8 秒 HTTP 超时），网络卡就跳过，半小时后再来。
+  try {
+    $elQ0 = ((Get-Date) - $script:BwSwapT0).TotalSeconds
+    if ($elQ0 -lt 20) { Send-BwScriptHeartbeat }
+    else { Log ('脚本心跳: 这轮已用 ' + [int]$elQ0 + ' 秒，跳过（下个节拍再发）') }
+  } catch {}
   exit $rcQ
 }
 
