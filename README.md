@@ -8,11 +8,29 @@
 <a href="https://github.com/kele551/ms-wallpaper-assistant/releases" title="点击去下载（GitHub 发行版 · 实时）"><img alt="Downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Dms-wallpaper-assistant%26kind%3Ddownloads&style=flat-square" height="30"></a>
 <a href="https://github.com/kele551/ms-wallpaper-assistant" title="浏览量 · GitHub 访问计数 · 实时"><img alt="浏览量" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Dms-wallpaper-assistant%26kind%3Dviews&style=flat-square" height="30"></a>
 
+<img alt="License" src="https://img.shields.io/badge/license-%E4%BF%9D%E7%95%99%E6%89%80%E6%9C%89%E6%9D%83%E5%88%A9-red?style=flat-square">
 <img alt="Platform" src="https://img.shields.io/badge/platform-Windows-blue?style=flat-square">
 <a href="https://github.com/kele551/ms-wallpaper-assistant/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kele551/ms-wallpaper-assistant?style=flat-square&label=release&color=blue"></a>
 <img alt="Last Commit" src="https://img.shields.io/github/last-commit/kele551/ms-wallpaper-assistant?style=flat-square&label=last%20commit&color=blue">
 
-海风（kele551）  https://github.com/kele551
+<a href="https://github.com/kele551/ms-wallpaper-assistant/stargazers"><img alt="GitHub Star" src="https://img.shields.io/github/stars/kele551/ms-wallpaper-assistant?style=flat-square&logo=github&label=GitHub%20Star&color=gold"></a>
+<a href="https://github.com/kele551/ms-wallpaper-assistant/network/members"><img alt="GitHub Fork" src="https://img.shields.io/github/forks/kele551/ms-wallpaper-assistant?style=flat-square&label=GitHub%20Fork&color=blue"></a>
+<a href="https://github.com/kele551"><img alt="Follow Author" src="https://img.shields.io/github/followers/kele551?style=flat-square&logo=github&label=follow%20author&color=blue"></a>
+
+<img alt="Category" src="https://img.shields.io/badge/%E5%88%86%E7%B1%BB-%E5%BA%94%E7%94%A8%E8%BD%AF%E4%BB%B6-blue?style=flat-square">
+<img alt="Single File" src="https://img.shields.io/badge/%E5%BD%A2%E6%80%81-%E5%8D%95%E6%96%87%E4%BB%B6exe-blue?style=flat-square">
+<img alt="Free" src="https://img.shields.io/badge/%E8%B4%B9%E7%94%A8-%E5%85%8D%E8%B4%B9%E6%97%A0%E5%B9%BF%E5%91%8A-brightgreen?style=flat-square">
+<img alt="Privacy" src="https://img.shields.io/badge/%E7%94%A8%E6%88%B7%E6%95%B0%E6%8D%AE-%E5%8F%AA%E5%8F%91%E8%84%B1%E6%95%8F%E9%94%99%E8%AF%AF%E8%AE%B0%E5%BD%95%E5%8F%AF%E5%85%B3%E9%97%AD-green?style=flat-square">
+
+<a href="https://github.com/kele551/ms-wallpaper-assistant/releases"><img alt="Download from GitHub" src="https://img.shields.io/badge/%F0%9F%93%A5_%E4%B8%8B%E8%BD%BD-GitHub%E4%B8%BB%E6%BA%90-c71d24?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
+<a href="https://github.com/kele551/ms-wallpaper-assistant"><img alt="GitHub repo" src="https://img.shields.io/badge/%F0%9F%90%99_%E4%BB%93%E5%BA%93-GitHub%E4%B8%BB%E4%BB%93-24292f?style=flat-square&logo=github&logoColor=white&labelColor=3d4552"></a>
+<a href="https://www.bilibili.com/video/BV1Tupx6kEBe"><img alt="Bilibili demo" src="https://img.shields.io/badge/%F0%9F%93%BA_%E6%BC%94%E7%A4%BA-B%E7%AB%99%E8%A7%86%E9%A2%91-00a1d6?style=flat-square&logo=bilibili&logoColor=white&labelColor=3d4552"></a>
+<a href="https://github.com/kele551/ms-wallpaper-assistant/issues"><img alt="Issues" src="https://img.shields.io/badge/%F0%9F%90%9E_%E5%8F%8D%E9%A6%88-%E6%8F%90Issue-0969da?style=flat-square&labelColor=3d4552"></a>
+<a href="#sponsor"><img alt="Sponsor" src="https://img.shields.io/badge/%E2%98%95_%E8%B5%9E%E8%B5%8F-%E8%AF%B7%E5%96%9D%E5%92%96%E5%95%A1-ff69b4?style=flat-square&labelColor=3d4552"></a>
+
+<p>🖼 <b>让 Windows 桌面壁纸自己换，你不用管</b>　·　Rust 原生重写 · 必应 / 聚焦 / 精选壁纸 / 万象 / 随拍五图源</p>
+
+<p>作者 <b>海风（kele551）</b>　·　<a href="https://github.com/kele551/ms-wallpaper-assistant">GitHub 主仓库</a></p>
 </div>
 
 一款自动更换 Windows 桌面壁纸的小工具：后台按节拍换图，托盘常驻，原生控制面板一点即开。
