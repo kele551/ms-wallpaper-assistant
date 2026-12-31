@@ -1,4 +1,19 @@
-# 桌面壁纸助手（Rust 全新版）
+<div align="center">
+<img src="icon.png" alt="桌面壁纸助手" height="120" width="120">
+
+<h1>桌面壁纸助手</h1>
+
+  <p>🔗 我的其他工具：<a href="https://kele551-apps.pages.dev/">工具合集</a> · <a href="https://github.com/kele551">作者主页</a></p>
+
+<a href="https://github.com/kele551/ms-wallpaper-assistant/releases" title="点击去下载（GitHub 发行版 · 实时）"><img alt="Downloads" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Dms-wallpaper-assistant%26kind%3Ddownloads&style=flat-square" height="30"></a>
+<a href="https://github.com/kele551/ms-wallpaper-assistant" title="浏览量 · GitHub 访问计数 · 实时"><img alt="浏览量" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fkele551-badge.kele551.workers.dev%2F%3Frepo%3Dms-wallpaper-assistant%26kind%3Dviews&style=flat-square" height="30"></a>
+
+<img alt="Platform" src="https://img.shields.io/badge/platform-Windows-blue?style=flat-square">
+<a href="https://github.com/kele551/ms-wallpaper-assistant/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kele551/ms-wallpaper-assistant?style=flat-square&label=release&color=blue"></a>
+<img alt="Last Commit" src="https://img.shields.io/github/last-commit/kele551/ms-wallpaper-assistant?style=flat-square&label=last%20commit&color=blue">
+
+海风（kele551）  https://github.com/kele551
+</div>
 
 一款自动更换 Windows 桌面壁纸的小工具：后台按节拍换图，托盘常驻，原生控制面板一点即开。
 
