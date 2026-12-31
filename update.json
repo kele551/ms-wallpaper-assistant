@@ -1,9 +1,9 @@
 {
   "version": "1.0.0",
-  "notes": "Rust 全新重写的第一个公开版：单文件免安装，透明玻璃界面，五图源自动补货，托盘常驻。",
+  "notes": "Rust 全新重写的第一个公开版：单文件免安装，透明玻璃界面，五图源自动补货，托盘常驻；设置页新增「热更」按钮，点一下即可检查更新。",
   "launcher": {
     "url": "https://github.com/kele551/ms-wallpaper-assistant/releases/latest/download/desktop-wallpaper.exe",
-    "sha256": "9273ec26660594dfbd2fbcd0168bad4b335c4a2e34e2c58a45283d9a1c97c467",
-    "size": 13971456
+    "sha256": "00c6b2c97d1d345f813c1d9a39db04227d0f1dbcafeb7a8e92f41d62c4af2ab9",
+    "size": 13980672
   }
 }
