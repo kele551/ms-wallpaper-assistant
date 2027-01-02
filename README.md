@@ -47,7 +47,8 @@
 
 | 版本 | 状态 | 文件 |
 | --- | --- | --- |
-| Rust 版 v1.1.1 | 当前版本 | [MSWallpaperAssistant.exe](https://github.com/kele551/ms-wallpaper-assistant/releases/latest/download/MSWallpaperAssistant.exe)（单文件，13.6 MB） |
+| Rust 版 v1.1.1 | 当前版本 | [desktop-wallpaper.exe](https://github.com/kele551/ms-wallpaper-assistant/releases/latest/download/desktop-wallpaper.exe)（单文件，13.6 MB） |
+| 免安装包 | 备用 | [DesktopWallpaper-v1.1.1.zip](https://github.com/kele551/ms-wallpaper-assistant/releases/latest/download/DesktopWallpaper-v1.1.1.zip) |
 | 升级清单 | 供程序自查 | [update.json](https://github.com/kele551/ms-wallpaper-assistant/blob/main/update.json) |
 
 ## 这个程序是做什么的
@@ -80,7 +81,7 @@
 
 ## 使用
 
-1. 下载 `MSWallpaperAssistant.exe`，放你想放的目录（例如 `D:\Program Files`），双击即用。
+1. 下载 `desktop-wallpaper.exe`，放你想放的目录（例如 `D:\Program Files`），双击即用。
 2. 「当前」页签点「换一张」立即换；觉得好看点「收藏」进图库。
 3. 「设置」里调来源（必应 / 聚焦）、画质与换图节奏，改完立刻生效、重启也记得。
 4. 关掉面板只是收进托盘，换图照常；托盘菜单可打开面板或退出。
